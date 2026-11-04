@@ -7,7 +7,8 @@
 > - 在docs目录不要保存任何图片
 > - 完成任务后完善本项目的README.md
 > - 完成任务后主动删除以后不需要的脚本和测试文件
-> - 完成所有任务后询问我是否要按照 docs\docker\dockerGitea.md 打包latest 并上传并更新容器ß
+> - 完成所有任务后询问我是否要按照 docs\docker\dockerGitea.md 打包latest 并上传并更新容器
+> - 完成所有任务后使用`git push origin main && git push github main`上传
 > - 如果需要更新了数据库最后告诉我迁移数据库
 
 更新要求：

@@ -123,6 +123,8 @@ Git 提交前：
 cd E:\py_worthpath
 python scripts/check_staged.py
 git diff --cached --stat
+
+git push origin main && git push github main
 ```
 
 具体验收结果、临时配置和未验证内容见 docs/VALIDATION.md。自动公共行情默认开启；回归过程可仅在当前后端进程设置 `$env:WORTHPATH_ENABLE_QUOTES = 'false'`，避免对既有用户执行行情刷新。未永久修改系统 PATH。
