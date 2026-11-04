@@ -698,5 +698,8 @@
   "确认从共享图标库下架此图标？现有账户图标和图片文件不会被删除。": "Remove this icon from the shared library? Existing account icons and image files will remain.",
   "图标": "Icon",
   "全部": "All",
-  "确认": "Confirm"
+  "确认": "Confirm",
+  "显示归档项目": "Show archived items",
+  "隐藏归档项目": "Hide archived items",
+  "当前筛选下没有项目，可切换筛选查看其他项目。": "No items match the current filters. Change the filters to view other items."
 }

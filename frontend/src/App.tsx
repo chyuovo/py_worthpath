@@ -302,6 +302,10 @@ export default function App() {
     setUnpaidOnly(false);
     setAssetQuickMode(false);
   }, [user?.username, user?.revealed]);
+  const [showArchived, setShowArchived] = useState(false);
+  useEffect(() => {
+    setShowArchived(false);
+  }, [page, user?.username]);
   const [quickMode, setQuickMode] = useState(false),
     [accountGroup, setAccountGroup] = useState<string | null>(null);
   useEffect(() => {
@@ -1179,6 +1183,15 @@ export default function App() {
     user.accountGroupOrder,
   );
   const groupRanks = new Map(groups.map((g, index) => [g, index]));
+  const visiblePositions = positions.filter(
+    (p) =>
+      p.kind === page &&
+      (showArchived || !p.archived) &&
+      (page !== 'account' || accountGroup === null || (p.groupName || '') === accountGroup) &&
+      (page !== 'account' ||
+        !quickMode ||
+        quickAccountVisible(p, repaymentMonth, businessDay, unpaidOnly, hideBooked)),
+  );
   return createElement(
     GroupOrderContext.Provider,
     { value: user.accountGroupOrder || [] },
@@ -1701,6 +1714,21 @@ export default function App() {
               <section
                 className={page === 'account' && quickMode ? 'panel quick-account-panel' : 'panel'}
               >
+                <div className="actions account-tools">
+                  <button
+                    type="button"
+                    className={showArchived ? 'primary' : 'secondary'}
+                    aria-pressed={showArchived}
+                    onClick={() => setShowArchived((shown) => !shown)}
+                  >
+                    {showArchived ? (
+                      <EyeOff size={17} aria-hidden="true" />
+                    ) : (
+                      <Eye size={17} aria-hidden="true" />
+                    )}
+                    {tr(showArchived ? '隐藏归档项目' : '显示归档项目')}
+                  </button>
+                </div>
                 {page === 'account' && (
                   <>
                     <div
@@ -1862,20 +1890,7 @@ export default function App() {
                     )}
                   </>
                 )}
-                {page === 'account' &&
-                  quickMode &&
-                  positions.some((p) => p.kind === 'account') &&
-                  !positions.some(
-                    (p) =>
-                      p.kind === 'account' &&
-                      (accountGroup === null || (p.groupName || '') === accountGroup) &&
-                      quickAccountVisible(p, repaymentMonth, businessDay, unpaidOnly, hideBooked),
-                  ) && (
-                    <p className="muted" role="status">
-                      {tr('当前筛选下没有账户，可切换筛选查看其他账户。')}
-                    </p>
-                  )}
-                {positions.some((p) => p.kind === page) ? (
+                {visiblePositions.length ? (
                   <div
                     className={
                       'position-grid' +
@@ -1883,23 +1898,7 @@ export default function App() {
                       (quickTransfer !== null && page === 'account' ? ' quick-transfer-select' : '')
                     }
                   >
-                    {positions
-                      .filter(
-                        (p) =>
-                          p.kind === page &&
-                          (page !== 'account' ||
-                            accountGroup === null ||
-                            (p.groupName || '') === accountGroup) &&
-                          (page !== 'account' ||
-                            !quickMode ||
-                            quickAccountVisible(
-                              p,
-                              repaymentMonth,
-                              businessDay,
-                              unpaidOnly,
-                              hideBooked,
-                            )),
-                      )
+                    {visiblePositions
                       .sort((a, b) =>
                         page === 'account'
                           ? (groupRanks.get(a.groupName || '') || 0) -
@@ -2021,6 +2020,10 @@ export default function App() {
                         </Fragment>
                       ))}
                   </div>
+                ) : positions.some((p) => p.kind === page) ? (
+                  <p className="muted" role="status">
+                    {tr('当前筛选下没有项目，可切换筛选查看其他项目。')}
+                  </p>
                 ) : (
                   <Empty
                     title={tr('还没有') + tr(labels[page])}

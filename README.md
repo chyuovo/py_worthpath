@@ -4,6 +4,8 @@ WorthPath 是一款个人资产与净值管理应用，支持账户、资产、�
 
 WorthPath 使用 Python FastAPI、SQLAlchemy、Alembic 和 MySQL，前端使用 React。当前项目独立运行，不再提供旧项目数据库接管工具。
 
+账户、资产和债务列表默认隐藏归档项目，可点击“显示归档项目”查看，再点击“隐藏归档项目”收起；切换列表或重新登录后默认隐藏。快速记账同样支持此筛选，归档项目仍按原规则计入总览。
+
 ## 两个独立项目
 
 - `frontend/`：React 19、Vite 7，独立 package.json、pnpm-lock.yaml 和 .env。
