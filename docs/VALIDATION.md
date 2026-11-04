@@ -119,3 +119,11 @@ ORM 与真实结构已匹配字段、类型、精度、默认值、索引、外�
 - 前端 15 项现有测试通过；生产构建通过，保留原有主包体积提示。
 - 使用临时静态服务与无头 Chrome、全量模拟 API 验证三个列表默认隐藏、显示/隐藏切换、快速记账模式及全归档空状态，未捕获页面错误。临时服务与浏览器已关闭，未连接真实账目。
 - 无数据库结构变更，无需迁移；本轮尚未打包或部署。
+
+## 归档筛选功能生产部署（2026-11-04）
+
+- 功能提交 `ae560f8` 已推送至 `origin/main`。构建并上传 `linux/amd64` 的 `latest` 镜像，摘要为 `sha256:1e86bd3f3cabe45106b4ba4449a5659a9dc8e20e995d4f93fa2c5ef8ea1cf399`。
+- 更新前数据库备份 `20261104-081411.sql.gz` 通过压缩、摘要及表数据数量校验；旧镜像保留为 `py-worthpath-rollback:20261104-before-update`。
+- 新镜像数据库结构检查返回 `No new upgrade operations detected.`，无需迁移。容器通过 `docker compose up -d --no-build --wait --wait-timeout 90 app` 更新并达到 healthy，沿用服务器原有网络与数据卷。
+- 公网 `/api/health` 返回 `status: ok`，首页已引用 `index-BWXT5vhG.js`；公网 JS 与本地已验证构建的 SHA-256 一致（`d72a13c06b3f7115c5b9470e703c23afd4fe82e66b998b8b5903387840c968de`）。启动完成且日志无 ERROR、Traceback 或 CRITICAL。
+- 本次仅部署前端筛选变更，未对真实账目执行修改或删除。
