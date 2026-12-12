@@ -27,11 +27,18 @@ chmod 600 /opt/docker/py_worthpath/.env.docker
 docker network inspect worthpath
 ```
 
-所有宿主机挂载均使用绝对路径：
+仓库中的 Compose 示例使用以下绝对路径。
 
 - /opt/docker/py_worthpath/data/icons → /app/data/icons
 - /opt/docker/py_worthpath/runtime → /app/runtime
 - /opt/docker/py_worthpath/backups → /app/backups
+
+2026-12-12 核对的线上部署使用命名卷保存 `/app/runtime` 和 `/app/backups`，图标目录使用绑定挂载。日常升级保留服务器现有的 Compose 文件和挂载，不要直接用示例覆盖。可以在服务器项目目录执行以下只读检查，按实际结果确认备份位置。
+
+```sh
+docker inspect --format '{{range .Mounts}}{{println .Type .Name .Source .Destination}}{{end}}' "$(docker compose ps -q app)"
+docker compose exec -T app python scripts/database.py verify /app/backups/YOUR_BACKUP.sql.gz
+```
 
 容器沿用 UID/GID 1000、外部网络 worthpath、host.docker.internal:host-gateway、127.0.0.1:3100、768m 内存和 0.5 CPU。MySQL 仍需监听容器可达接口，并允许该网络来源。
 
