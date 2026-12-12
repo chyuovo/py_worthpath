@@ -1,11 +1,33 @@
 # 项目业务：账户、独立资产和债务共用原有契约，不改变统计开关及历史语义。
-from sqlalchemy import select, delete, or_, func
-from .models import *
-from .common import *
-from .schemas import PositionInput, Meta, RevisionInput
-from .queries import *
-from .calculation import totals, trend
+from datetime import date, timedelta
+
+from sqlalchemy import delete, func, or_, select
+
 from . import transfers
+from .calculation import totals, trend
+from .common import (
+    PAIRED,
+    business_date,
+    business_day,
+    dec,
+    decimal_string,
+    fail,
+    fixed,
+    iso,
+    one,
+    row,
+    today,
+)
+from .models import Icon, Position, PositionLink, Revision, Schedule, Transfer, User
+from .queries import (
+    current_positions,
+    current_rates,
+    latest,
+    own,
+    positions_query,
+    rate_history,
+)
+from .schemas import Meta, PositionInput, RevisionInput, check_day
 
 
 def metal_performance(p, balance, has_revision):
@@ -24,31 +46,29 @@ def metal_performance(p, balance, has_revision):
     }
 
 
-def list_positions(s, r, kind=None):
+def list_positions(s, r, kind=None, *, id=None):
     if kind is not None and kind not in ("account", "asset", "debt"):
         fail("项目类型无效")
-    ps = current_positions(s, r, kind)
+    day = today()
+    ps = current_positions(s, r, kind, id=id, as_of=day, include_links=True)
     u = s.get(User, r.userId)
-    rs = current_rates(s, r, [p["currency"] for p in ps], u.baseCurrency, today())
-    amounts = {i["id"]: i for i in totals(ps, rs, u.baseCurrency, today())["items"]}
-    activity = set(
-        s.scalars(
-            select(Revision.positionId).where(
-                Revision.positionId.in_([p["id"] for p in ps]),
-                Revision.effectiveDate >= business_date(today()),
-                Revision.effectiveDate < business_date(today()) + timedelta(days=1),
-            )
-        )
-    )
+    rs = current_rates(s, r, [p["currency"] for p in ps], u.baseCurrency, day)
+    amounts = {i["id"]: i for i in totals(ps, rs, u.baseCurrency, day)["items"]}
     out = []
     for p in ps:
         revisions = p.pop("revisions")
         p.pop("userId")
-        amount = decimal_string(revisions[0]["amount"]) if revisions else "0"
+        latest_revision = revisions[0] if revisions else None
+        amount = decimal_string(latest_revision["amount"]) if latest_revision else "0"
+        # The snapshot already stops before tomorrow, so its last row is
+        # enough to decide whether this item was booked today.
+        booked = (
+            latest_revision and business_day(latest_revision["effectiveDate"]) == day
+        )
         out.append(
             {
                 **p,
-                "activityDate": today() if p["id"] in activity else None,
+                "activityDate": day if booked else None,
                 **metal_performance(p, amount, bool(revisions)),
                 "amount": amount,
                 "converted": amounts[p["id"]]["converted"],
@@ -59,12 +79,10 @@ def list_positions(s, r, kind=None):
 
 
 def detail(s, r, id):
-    own(s, r, id)
-    p = current_positions(s, r, id=id)[0]
-    revs = p.pop("revisions")
-    p.pop("userId")
-    amount = decimal_string(revs[0]["amount"]) if revs else "0"
-    return {**p, **metal_performance(p, amount, bool(revs)), "amount": amount}
+    rows = list_positions(s, r, id=id)
+    if not rows:
+        fail("项目不存在", 404)
+    return rows[0]
 
 
 def icon_visible(s, r, id, previous_id=None):
@@ -105,7 +123,6 @@ def create(s, r, body):
 def edit(s, r, id, body):
     parsed = Meta.model_validate(body)
     v = parsed.model_dump(exclude_unset=True)
-    v = {"notes": "", "archived": False, "hidden": False, **v}
     p = own(s, r, id, True)
     if (
         p.kind == "account"
@@ -317,7 +334,19 @@ def links(s, r, id, body):
     ).all()
     if len(targets) != len(ids):
         fail("只能关联自己的账户或资产")
-    s.execute(delete(PositionLink).where(PositionLink.sourceId == id))
+    # The locked ledger exposes only visible targets. Retain links the editor could not see.
+    visible = positions_query(r).with_only_columns(Position.id)
+    links_to_replace = delete(PositionLink).where(PositionLink.sourceId == id)
+    if not r.revealed:
+        retained = s.scalar(
+            select(func.count())
+            .select_from(PositionLink)
+            .where(PositionLink.sourceId == id, PositionLink.targetId.not_in(visible))
+        )
+        if retained + len(ids) > 20:
+            fail("关联总数不能超过 20 项")
+        links_to_replace = links_to_replace.where(PositionLink.targetId.in_(visible))
+    s.execute(links_to_replace)
     s.add_all([PositionLink(sourceId=id, targetId=target) for target in ids])
     return {"ok": True}
 
@@ -329,7 +358,8 @@ def overview(s, r):
         daily(r.userId, "rates")
         daily(r.userId, "metals")
     u = s.get(User, r.userId)
-    ps = current_positions(s, r)
+    day = today()
+    ps = current_positions(s, r, as_of=day)
     for p in ps:
         p["included"] = p["included"] and (
             p["kind"] != "asset" or u.includeIndependentAssets
@@ -338,17 +368,15 @@ def overview(s, r):
         "baseCurrency": u.baseCurrency,
         **totals(
             ps,
-            current_rates(s, r, [p["currency"] for p in ps], u.baseCurrency, today()),
+            current_rates(s, r, [p["currency"] for p in ps], u.baseCurrency, day),
             u.baseCurrency,
-            today(),
+            day,
         ),
         "revealed": r.revealed,
     }
 
 
 def trend_data(s, r, query):
-    from .schemas import check_date
-
     if set(query) - {"from", "to", "grain"}:
         fail("趋势参数无效")
     end = query.get("to", today())
@@ -356,8 +384,11 @@ def trend_data(s, r, query):
         "from", (date.fromisoformat(today()) - timedelta(days=89)).isoformat()
     )
     grain = query.get("grain", "day")
-    check_date(start)
-    check_date(end)
+    try:
+        check_day(start)
+        check_day(end)
+    except ValueError:
+        fail("趋势日期无效")
     if grain not in ("day", "week", "month"):
         fail("趋势粒度无效")
     maximum = {"day": 365, "week": 1095, "month": 3652}[grain]

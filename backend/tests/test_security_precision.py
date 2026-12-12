@@ -1,12 +1,16 @@
 # 保留必要的高风险回归：管理员撤销权限，以及跨线程 Decimal 精度和原序列化。
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 from decimal import Decimal, localcontext
-from datetime import datetime
-import uuid, httpx
+
+import httpx
+import pytest
+from mysql_support import ROOT_URL
 from sqlalchemy import delete
-from test_core_mysql import users, ROOT_URL
-from app.common import dec, fixed, decimal_string
+
 from app.calculation import totals
+from app.common import dec, decimal_string, fixed
 from app.database import transaction
 from app.models import User
 
@@ -35,7 +39,7 @@ def test_decimal_precision_and_original_serialization():
     rate = dict(
         currency="USD",
         baseCurrency="CNY",
-        date=__import__("datetime").date(2026, 9, 1),
+        date=date(2026, 9, 1),
         rate="999999999999.999999999999",
         source="manual",
     )
@@ -49,6 +53,7 @@ def test_decimal_precision_and_original_serialization():
     assert actual["assets"] == expected and actual["net"] == expected
 
 
+@pytest.mark.mysql
 def test_admin_roles_first_password_and_revocation(users):
     admin, other = users
     actor = admin.get("/auth/me").json()["id"]

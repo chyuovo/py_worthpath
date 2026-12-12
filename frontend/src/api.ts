@@ -7,21 +7,61 @@ export class ApiError extends Error {
     super(message);
   }
 }
-export async function api<T>(path: string, method = 'GET', data?: unknown): Promise<T> {
-  const finish = path === '/auth/activity' ? () => {} : beginRequest();
+export async function api<T>(
+  path: string,
+  method = 'GET',
+  data?: unknown,
+  controller = new AbortController(),
+): Promise<T> {
+  const finish = path === '/auth/activity' ? () => {} : beginRequest(method !== 'GET');
+  const timer = setTimeout(() => controller.abort(), method === 'GET' ? 20000 : 60000);
   try {
     const res = await fetch('/api' + path, {
       method,
+      signal: controller.signal,
       credentials: 'same-origin',
       headers: data === undefined ? {} : { 'Content-Type': 'application/json' },
       body: data === undefined ? undefined : JSON.stringify(data),
     });
-    const body = await res.json().catch(() => ({ message: '服务响应异常' }));
-    if (!res.ok) throw new ApiError(body.message || '操作失败', res.status);
+    const body = await res.json().catch(() => null);
+    if (!res.ok) throw new ApiError(body?.message || '服务响应异常', res.status);
+    if (!body || typeof body !== 'object') throw new ApiError('服务响应异常', 502);
     return body;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError('网络连接失败或超时，请检查网络', 0);
   } finally {
+    clearTimeout(timer);
     finish();
   }
+}
+
+// For reads tied to one mounted view. Strict Mode may immediately clean up
+// and recreate an effect. Avoid issuing its first request or applying stale data.
+export function readView<T>(
+  path: string,
+  receive: (value: T) => void,
+  reject: (error: ApiError) => void,
+  settled?: () => void,
+) {
+  const request = new AbortController();
+  queueMicrotask(async () => {
+    if (request.signal.aborted) return;
+    try {
+      const value = await api<T>(path, 'GET', undefined, request);
+      if (!request.signal.aborted) receive(value);
+    } catch (error) {
+      if (!request.signal.aborted)
+        reject(error instanceof ApiError ? error : new ApiError('服务响应异常', 502));
+    } finally {
+      if (!request.signal.aborted) settled?.();
+    }
+  });
+  return () => request.abort();
+}
+
+export function uncertainResult(error: unknown) {
+  return error instanceof ApiError && (error.status === 0 || error.status >= 500);
 }
 export type User = {
   id?: string;
@@ -133,18 +173,31 @@ export function today() {
 }
 export const nowMinute = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 16);
 export const displayTime = (s: string) => s.replace('T', ' ');
-export function money(v: string, currency: string) {
-  const [whole, frac] = v.split('.');
+// The API also returns Decimal.js notation for very small balances. Never
+// round-trip a monetary value through a JavaScript floating point number.
+export function plainDecimal(value: string) {
+  const match = /^(-?)(\d)(?:\.(\d+))?e-(\d{1,2})$/i.exec(value);
+  if (!match || Number(match[4]) < 1) return value;
+  return match[1] + '0.' + '0'.repeat(Number(match[4]) - 1) + match[2] + (match[3] || '');
+}
+export function money(v: string, currency: string, signed = false) {
+  const amount = plainDecimal(v);
+  const sign = /^-?0(\.0+)?$/.test(amount) ? '' : amount.startsWith('-') ? '-' : signed ? '+' : '';
+  const [whole, frac] = amount.replace(/^-/, '').split('.');
   const symbol =
     (
       { CNY: '¥', USD: 'US$', HKD: 'HK$', EUR: '€', GBP: '£', JPY: 'JP¥' } as Record<string, string>
     )[currency] || currency;
-  return `${symbol} ${whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}${frac !== undefined ? '.' + frac : ''}`;
+  return (
+    sign +
+    (symbol ? symbol + ' ' : '') +
+    `${whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}${frac !== undefined ? '.' + frac : ''}`
+  );
 }
 
 export type Transfer = {
   id: string;
-  operation: string;
+  operation: 'transfer' | 'borrow' | 'lend' | 'collect' | 'repay';
   sourceId: string;
   targetId: string;
   source: { name: string; kind: string };
@@ -174,10 +227,13 @@ export function positionAmount(
   p: Pick<Position, 'side'> & { amount?: string },
   value = p.amount || '0',
 ) {
+  value = plainDecimal(value);
   if (p.side !== 'liability' || /^-?0(?:\.0+)?$/.test(value))
     return value.replace(/^-0(?=\.0+$|$)/, '0');
   return value.startsWith('-') ? value.slice(1) : '-' + value;
 }
 export function accountInputAmount(p: Pick<Position, 'kind' | 'side'>, value: string) {
-  return p.kind === 'account' ? positionAmount(p, value) : value;
+  return p.kind === 'account' ? positionAmount(p, value) : plainDecimal(value);
 }
+
+export const iconUrl = (id: string) => '/api/icons/' + encodeURIComponent(id) + '/image';

@@ -88,10 +88,12 @@ export function ReviewDialog({
 }
 type Draft = Preview & { error?: string };
 export function AgentDrafts({
+  readOnly,
   initialId,
   close,
   changed,
 }: {
+  readOnly: boolean;
   initialId?: string;
   close: () => void;
   changed: () => void;
@@ -126,8 +128,15 @@ export function AgentDrafts({
     }
   }
   useEffect(() => {
-    void load(true);
-  }, [initialId]);
+    if (readOnly) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (active) void load(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [initialId, readOnly]);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
@@ -170,8 +179,10 @@ export function AgentDrafts({
     }
   }
   return (
-    <ReviewDialog close={close} busy={busy}>
-      {loading ? (
+    <ReviewDialog title={readOnly ? '查看详情' : '审阅草稿'} close={close} busy={busy}>
+      {readOnly ? (
+        <AgentOperation id={initialId || null} readOnly />
+      ) : loading ? (
         <p>正在读取全部草稿…</p>
       ) : detail ? (
         <AgentOperation id={initialId || null} changed={changed} />

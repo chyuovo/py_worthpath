@@ -1,17 +1,22 @@
 # 查询与分页：先按用户和隐藏权限过滤，再读取余额历史；游标保留业务时间及顺序。
-import base64, json
-from uuid import UUID
-from datetime import timedelta
-from sqlalchemy import select, func, and_, or_, union_all, text
-from sqlalchemy.orm import aliased
-from .models import Position, Revision, ExchangeRate, PositionLink, User
-from .common import *
+from datetime import date, timedelta
+
+from sqlalchemy import and_, func, or_, select, text, union_all
+from sqlalchemy.orm import Load, aliased
+
 from .calculation import history_row
+from .common import business_date, decimal_string, fail, row, today
+from .models import ExchangeRate, Position, PositionLink, Revision
+from .pagination import LedgerPage
+
+
+def position_scope(r, model=Position):
+    owner = model.userId == r.userId
+    return owner if r.revealed else and_(owner, model.hidden.is_(False))
 
 
 def positions_query(r):
-    q = select(Position).where(Position.userId == r.userId)
-    return q if r.revealed else q.where(Position.hidden.is_(False))
+    return select(Position).where(position_scope(r))
 
 
 def own(s, r, id, lock=False):
@@ -24,26 +29,40 @@ def own(s, r, id, lock=False):
     return p
 
 
-def latest(s, id, before=None):
+def lock_positions(s, r, ids):
+    # Transfer creation and replay must take the same locks in the same order.
+    return s.scalars(
+        select(Position)
+        .where(Position.userId == r.userId, Position.id.in_(sorted(set(ids))))
+        .order_by(Position.id)
+        .with_for_update()
+    ).all()
+
+
+def lock_active_positions(s, r, ids):
+    return [
+        p
+        for p in lock_positions(s, r, ids)
+        if not p.archived and (r.revealed or not p.hidden)
+    ]
+
+
+def _latest_query(id, before):
     q = select(Revision).where(Revision.positionId == id)
     if before:
         q = q.where(Revision.effectiveDate < before)
-    return s.scalar(
-        q.order_by(Revision.effectiveDate.desc(), Revision.sequence.desc()).limit(1)
-    )
+    return q.order_by(Revision.effectiveDate.desc(), Revision.sequence.desc()).limit(1)
+
+
+def latest(s, id, before=None):
+    return s.scalar(_latest_query(id, before))
 
 
 # 每个项目只走索引读取一条最新记录，避免 ORM 对多项目逐个查询或扫描全部历史。
-def latest_many(s, ids, before):
+def latest_many(s, ids, before=None):
     output = []
     for offset in range(0, len(ids), 100):
-        branches = [
-            select(Revision)
-            .where(Revision.positionId == id, Revision.effectiveDate < before)
-            .order_by(Revision.effectiveDate.desc(), Revision.sequence.desc())
-            .limit(1)
-            for id in ids[offset : offset + 100]
-        ]
+        branches = [_latest_query(id, before) for id in ids[offset : offset + 100]]
         if branches:
             output.extend(
                 s.scalars(select(Revision).from_statement(union_all(*branches))).all()
@@ -52,8 +71,23 @@ def latest_many(s, ids, before):
 
 
 def current_positions(
-    s, r, kind=None, id=None, all_history=False, start=None, end=None, daily_only=False
+    s,
+    r,
+    kind=None,
+    *,
+    id=None,
+    all_history=False,
+    start=None,
+    end=None,
+    daily_only=False,
+    as_of=None,
+    include_links=False,
 ):
+    """Read a snapshot or a time range, always scoped to the caller's positions.
+
+    Only detail, list and backup need outgoing links. A bounded period also
+    includes the balance immediately before its first business day.
+    """
     q = positions_query(r)
     if kind:
         q = q.where(Position.kind == kind)
@@ -91,24 +125,29 @@ def current_positions(
             rows = latest_many(s, ids, business_date(start)) + rows
         rows.sort(key=lambda v: (v.effectiveDate, v.sequence))
     else:
-        rows = latest_many(s, ids, business_date(today()) + timedelta(days=1))
+        rows = latest_many(s, ids, business_date(as_of or today()) + timedelta(days=1))
     for rev in rows:
         grouped[rev.positionId].append(row(rev))
+    result = [{**row(p), "revisions": grouped[p.id]} for p in ps]
+    if include_links:
+        outgoing = _outgoing(s, r, ids)
+        for p in result:
+            p["outgoing"] = outgoing[p["id"]]
+    return result
+
+
+def _outgoing(s, r, ids):
     links_query = (
-        select(PositionLink, Position)
+        select(PositionLink, Position.name, Position.kind)
         .join(Position, Position.id == PositionLink.targetId)
-        .where(PositionLink.sourceId.in_(ids), Position.userId == r.userId)
+        .where(PositionLink.sourceId.in_(ids), position_scope(r))
     )
-    if not r.revealed:
-        links_query = links_query.where(Position.hidden.is_(False))
     outgoing = {id: [] for id in ids}
-    for link, target in s.execute(links_query):
+    for link, name, kind in s.execute(links_query):
         outgoing[link.sourceId].append(
-            {**row(link), "target": {"name": target.name, "kind": target.kind}}
+            {**row(link), "target": {"name": name, "kind": kind}}
         )
-    return [
-        {**row(p), "revisions": grouped[p.id], "outgoing": outgoing[p.id]} for p in ps
-    ]
+    return outgoing
 
 
 def current_rates(s, r, currencies, base, day):
@@ -162,119 +201,55 @@ def rates(s, r):
     ]
 
 
-def page_input(query):
-    if set(query) - {"limit", "cursor", "positionId", "from", "to"}:
-        fail("分页参数无效")
-    try:
-        limit = int(query.get("limit", 50))
-        if not 1 <= limit <= 100:
-            raise ValueError()
-        cursor = None
-        if query.get("cursor"):
-            raw = query["cursor"]
-            if len(raw) > 512:
-                raise ValueError()
-            cursor = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
-            if not isinstance(cursor, dict) or set(cursor) != {"time", "key"}:
-                raise ValueError()
-            if (
-                not isinstance(cursor["time"], str)
-                or not cursor["time"].endswith("Z")
-                or not isinstance(cursor["key"], str)
-                or not 1 <= len(cursor["key"]) <= 64
-            ):
-                raise ValueError()
-            cursor = (
-                datetime.fromisoformat(cursor["time"].replace("Z", "+00:00")).replace(
-                    tzinfo=None
-                ),
-                cursor["key"],
-            )
-        if query.get("from") and query.get("to") and query["from"] > query["to"]:
-            fail("开始日期不能晚于结束日期")
-        from .schemas import check_date
-
-        if query.get("positionId"):
-            UUID(query["positionId"])
-        for key in ("from", "to"):
-            if key in query:
-                if len(query[key]) != 10:
-                    raise ValueError()
-                check_date(query[key])
-        return {**query, "limit": limit, "cursor": cursor}
-    except (ValueError, TypeError, KeyError):
-        fail("分页参数无效")
-
-
-def encode_cursor(time, key):
-    return (
-        base64.urlsafe_b64encode(
-            json.dumps(
-                {"time": iso(time), "key": str(key)}, separators=(",", ":")
-            ).encode()
-        )
-        .decode()
-        .rstrip("=")
+def _history_item(revision, position, before):
+    # Preserve the public decimal serialization of the previous balance.
+    item = history_row(
+        {
+            "id": position.id,
+            "name": position.name,
+            "kind": position.kind,
+            "side": position.side,
+            "currency": position.currency,
+        },
+        row(revision),
+        before if before is not None else 0,
     )
+    item["before"] = decimal_string(before) if before is not None else "0"
+    return item
 
 
 def history(s, r, query):
-    q = page_input(query)
-    pq = positions_query(r)
-    if q.get("positionId"):
-        pq = pq.where(Position.id == q["positionId"])
-    ps = {p.id: p for p in s.scalars(pq)}
-    rq = select(Revision).where(Revision.positionId.in_(ps))
-    if q.get("from"):
-        rq = rq.where(Revision.effectiveDate >= business_date(q["from"]))
-    if q.get("to"):
-        rq = rq.where(
-            Revision.effectiveDate < business_date(q["to"]) + timedelta(days=1)
-        )
-    if q["cursor"]:
-        t, k = q["cursor"]
-        try:
-            k = int(k)
-        except ValueError:
-            fail("分页游标无效")
-        rq = rq.where(
+    page = LedgerPage.parse(query)
+    prior = aliased(Revision)
+    # The predecessor may be outside the page or date filter. Use the existing
+    # (positionId, effectiveDate, sequence) index without extra round trips.
+    previous_amount = (
+        select(prior.amount)
+        .where(
+            prior.positionId == Revision.positionId,
             or_(
-                Revision.effectiveDate < t,
-                and_(Revision.effectiveDate == t, Revision.sequence < k),
-            )
-        )
-    records = s.scalars(
-        rq.order_by(Revision.effectiveDate.desc(), Revision.sequence.desc()).limit(
-            q["limit"] + 1
-        )
-    ).all()
-    items = []
-    for rev in records[: q["limit"]]:
-        prior = s.scalar(
-            select(Revision)
-            .where(
-                Revision.positionId == rev.positionId,
-                or_(
-                    Revision.effectiveDate < rev.effectiveDate,
-                    and_(
-                        Revision.effectiveDate == rev.effectiveDate,
-                        Revision.sequence < rev.sequence,
-                    ),
+                prior.effectiveDate < Revision.effectiveDate,
+                and_(
+                    prior.effectiveDate == Revision.effectiveDate,
+                    prior.sequence < Revision.sequence,
                 ),
+            ),
+        )
+        .order_by(prior.effectiveDate.desc(), prior.sequence.desc())
+        .limit(1)
+        .correlate(Revision)
+        .scalar_subquery()
+    )
+    stmt = (
+        select(Revision, Position, previous_amount)
+        .join(Position, Position.id == Revision.positionId)
+        .where(position_scope(r))
+        .options(
+            Load(Position).load_only(
+                Position.name, Position.kind, Position.side, Position.currency
             )
-            .order_by(Revision.effectiveDate.desc(), Revision.sequence.desc())
-            .limit(1)
         )
-        item = history_row(
-            row(ps[rev.positionId]), row(rev), prior.amount if prior else 0
-        )
-        item["before"] = decimal_string(prior.amount) if prior else "0"
-        items.append(item)
-    last = records[q["limit"] - 1] if len(records) > q["limit"] else None
-    return {
-        "items": items,
-        "nextCursor": encode_cursor(last.effectiveDate, last.sequence)
-        if last
-        else None,
-        "revealed": r.revealed,
-    }
+    )
+    if page.position_id:
+        stmt = stmt.where(Revision.positionId == page.position_id)
+    return page.fetch(s, stmt, Revision.sequence, _history_item, r.revealed)

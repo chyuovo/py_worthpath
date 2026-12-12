@@ -1,10 +1,26 @@
 # 贵金属估价：按原重量、纯度和报价计算，保留历史，失败时不覆盖已有估值。
-import json, httpx
+import json
+from datetime import date, datetime, timedelta
+
+import httpx
 from sqlalchemy import select
-from .common import *
-from .models import *
-from .queries import own, latest
-from .schemas import money, check_date
+
+from .common import (
+    CURRENCIES,
+    business_date,
+    business_day,
+    business_time,
+    dec,
+    fail,
+    fixed,
+    iso,
+    now,
+    one,
+    today,
+)
+from .models import MetalPrice, Position, Revision, User
+from .queries import latest, own
+from .schemas import check_date, money
 from .settings import PUBLIC_RATES
 
 STATUS = {}
@@ -190,83 +206,77 @@ def refresh(s, r):
         fail("贵金属价格更新失败，已有价格与估值已保留，请稍后重试", 502)
 
 
-def dispatch(s, r, request, response, body):
-    path = request.scope["route"].path
-    if path == "/api/metals":
-        if not r.agent:
-            from .quotes import daily
+def prices(s, r):
+    if not r.agent:
+        from .quotes import daily
 
-            daily(r.userId, "metals")
-        return {
-            "status": status(r.userId),
-            "prices": list(
-                s.scalars(
-                    select(MetalPrice)
-                    .where(MetalPrice.userId == r.userId)
-                    .order_by(MetalPrice.date.desc())
-                    .limit(100)
-                )
-            ),
-        }
-    if path == "/api/metals/refresh":
-        return refresh(s, r)
-    if path == "/api/metals/holdings":
-        v = config(body, True)
-        when = business_date(v.pop("date"))
-        v["name"] = v["name"].strip()
-        p = Position(
-            userId=r.userId,
-            kind="asset",
-            side="asset",
-            category="gold",
-            notes="",
-            createdAt=when,
-            **{k: x for k, x in v.items() if k != "notes"},
-        )
-        p.notes = v.get("notes", "")
-        s.add(p)
-        s.flush()
-        quote = s.scalar(
+        daily(r.userId, "metals")
+    return {
+        "status": status(r.userId),
+        "prices": list(
+            s.scalars(
+                select(MetalPrice)
+                .where(MetalPrice.userId == r.userId)
+                .order_by(MetalPrice.date.desc())
+                .limit(100)
+            )
+        ),
+    }
+
+
+def _has_quote(s, r, p, day):
+    return (
+        s.scalar(
             select(MetalPrice.id)
             .where(
                 MetalPrice.userId == r.userId,
                 MetalPrice.metalType == p.metalType,
                 MetalPrice.currency == p.currency,
-                MetalPrice.date <= date.fromisoformat(business_day(when)),
+                MetalPrice.date <= date.fromisoformat(day),
             )
             .limit(1)
         )
-        if quote:
-            from .auth import Context
+        is not None
+    )
 
-            value(s, Context(r.userId, r.sessionId, True), p.id, True, when)
-        from .quotes import invalidate
 
-        invalidate(r.userId, "metals")
-        return {"id": p.id, "valuationAvailable": bool(quote)}
-    if path == "/api/metals/{id}":
-        v = config(body)
-        p = own(s, r, request.path_params["id"], True)
-        if p.kind != "asset" or p.category != "gold" or p.archived:
-            fail("贵金属资产不存在或已归档", 404)
-        for k, x in v.items():
-            setattr(p, k, x)
-        s.flush()
-        if p.autoValuation and s.scalar(
-            select(MetalPrice.id)
-            .where(
-                MetalPrice.userId == r.userId,
-                MetalPrice.metalType == p.metalType,
-                MetalPrice.currency == p.currency,
-                MetalPrice.date <= date.fromisoformat(today()),
-            )
-            .limit(1)
-        ):
-            value(s, r, p.id, True)
-        from .quotes import invalidate
+def create_holding(s, r, body):
+    v = config(body, True)
+    when = business_date(v.pop("date"))
+    v["name"] = v["name"].strip()
+    p = Position(
+        userId=r.userId,
+        kind="asset",
+        side="asset",
+        category="gold",
+        notes=v.pop("notes", ""),
+        createdAt=when,
+        **v,
+    )
+    s.add(p)
+    s.flush()
+    quote = _has_quote(s, r, p, business_day(when))
+    if quote:
+        from .auth import Context
 
-        invalidate(r.userId, "metals")
-        return {"message": "贵金属估价设置已保存"}
-    if path == "/api/metals/{id}/value":
-        return value(s, r, request.path_params["id"], True)
-    return NotImplemented
+        value(s, Context(r.userId, r.sessionId, True), p.id, True, when)
+    from .quotes import invalidate
+
+    invalidate(r.userId, "metals")
+    return {"id": p.id, "valuationAvailable": quote}
+
+
+def configure_holding(s, r, position_id, body):
+    v = config(body)
+    p = own(s, r, position_id, True)
+    if p.kind != "asset" or p.category != "gold" or p.archived:
+        fail("贵金属资产不存在或已归档", 404)
+    for k, x in v.items():
+        setattr(p, k, x)
+    s.flush()
+    if p.autoValuation and _has_quote(s, r, p, today()):
+        value(s, r, p.id, True)
+    from .quotes import invalidate
+
+    invalidate(r.userId, "metals")
+    return {"message": "贵金属估价设置已保存"}

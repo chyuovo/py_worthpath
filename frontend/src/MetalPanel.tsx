@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, money, type Position } from './api';
+import { api, readView, money, type Position } from './api';
 import { t as tr } from './i18n';
 import { useToast } from './Toast';
 type Quote = { metalType: string; currency: string; price: string; date: string; source: string };
 type Data = { status: { state: string; message: string }; prices: Quote[] };
 export function MetalPanel({
   position,
+  readOnly,
   refresh,
 }: {
   position?: Position;
+  readOnly: boolean;
   refresh: () => Promise<void>;
 }) {
   const refreshRef = useRef(refresh);
@@ -23,18 +25,8 @@ export function MetalPanel({
     setData(await api<Data>('/metals'));
   }
   useEffect(() => {
-    let active = true;
-    void api<Data>('/metals')
-      .then((v) => {
-        if (active) setData(v);
-      })
-      .catch((e) => {
-        if (active) setError(e.message);
-      });
-    return () => {
-      active = false;
-    };
-  }, [position]);
+    return readView<Data>('/metals', setData, (error) => setError(error.message));
+  }, [position?.id]);
   useEffect(() => {
     if (data?.status.state !== 'updating') return;
     let active = true;
@@ -90,7 +82,7 @@ export function MetalPanel({
           '黄金与白银按重量及每克参考价估值。每日尝试更新，失败保留旧价；参考价不含工费与回收折价。',
         )}
       </p>
-      {position && (
+      {position && !readOnly && (
         <form
           key={
             position.id +
@@ -162,26 +154,31 @@ export function MetalPanel({
           </p>
         </form>
       )}
-      <div className="actions">
-        <button
-          className="secondary"
-          disabled={busy}
-          onClick={() => void act(() => api('/metals/refresh', 'POST', {}), '贵金属参考价已更新')}
-        >
-          {tr('刷新贵金属价格')}
-        </button>
-        {position && (
+      {!readOnly && (
+        <div className="actions">
           <button
-            className="primary"
-            disabled={busy || !quote || position.archived}
-            onClick={() =>
-              void act(() => api('/metals/' + position.id + '/value', 'POST', {}), '估价已记入历史')
-            }
+            className="secondary"
+            disabled={busy}
+            onClick={() => void act(() => api('/metals/refresh', 'POST', {}), '贵金属参考价已更新')}
           >
-            {tr('应用估价')}
+            {tr('刷新贵金属价格')}
           </button>
-        )}
-      </div>
+          {position && (
+            <button
+              className="primary"
+              disabled={busy || !quote || position.archived}
+              onClick={() =>
+                void act(
+                  () => api('/metals/' + position.id + '/value', 'POST', {}),
+                  '估价已记入历史',
+                )
+              }
+            >
+              {tr('应用估价')}
+            </button>
+          )}
+        </div>
+      )}
       {quote && (
         <p>
           {tr('参考价')}：{money(quote.price, quote.currency)}/{tr('克')} ·{' '}

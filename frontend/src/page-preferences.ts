@@ -45,10 +45,19 @@ export function initialSettingsSection() {
   const [page, section] = location.hash.slice(1).split('/');
   return page === 'settings' && sections.includes(section) ? section : '';
 }
-export function persistPage(page: string, section: string) {
+export function persistPage(page: string, section: string, push = false, selected: string | null = null) {
   if (!pages.includes(page)) return;
   const hash =
     '#' + page + (page === 'settings' && sections.includes(section) ? '/' + section : '');
-  if (location.hash !== hash)
-    history.replaceState(null, '', location.pathname + location.search + hash);
+  if (location.hash === hash && (history.state?.positionId ?? null) === selected) return;
+  const url = location.pathname + location.search + hash;
+  const state = selected ? { positionId: selected } : null;
+  if (push) history.pushState(state, '', url);
+  else history.replaceState(state, '', url);
+}
+
+export function selectedFromHistory(page: string): string | null {
+  const id = history.state?.positionId;
+  return ['account', 'debt', 'asset'].includes(page) &&
+    typeof id === 'string' && /^[0-9a-f-]{36}$/i.test(id) ? id : null;
 }

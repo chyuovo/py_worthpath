@@ -1,41 +1,44 @@
-import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import { pendingRequests, subscribeRequests } from './request-loading';
+import { pendingRequests, pendingWrites, subscribeRequests } from './request-loading';
 import { t, useLocale } from './i18n';
+
 export function FullScreenLoading() {
   useLocale();
   const dialog = useRef<HTMLDialogElement>(null);
-  const pending = useSyncExternalStore(subscribeRequests, pendingRequests, () => 0);
-  const visible = pending > 0;
+  const pending = useSyncExternalStore(subscribeRequests, pendingRequests, () => 0) > 0;
+  const writing = useSyncExternalStore(subscribeRequests, pendingWrites, () => 0) > 0;
+  const [visible, setVisible] = useState(false);
   useEffect(() => {
-    if (!visible) return;
-    if (dialog.current && !dialog.current.open) dialog.current.showModal();
-    const root = document.getElementById('root');
-    if (!root) return;
-    const previous = root.inert;
-    root.inert = true;
-    root.setAttribute('aria-busy', 'true');
-    return () => {
-      root.inert = previous;
-      root.removeAttribute('aria-busy');
-    };
-  }, [visible]);
-  return visible
-    ? createPortal(
-        <dialog
-          ref={dialog}
-          className="fullscreen-loading"
-          aria-label={t('正在加载…')}
-          onCancel={(event) => event.preventDefault()}
-        >
-          <div role="status" aria-live="polite">
-            <div className="loading-card">
-              <span className="loading-spinner" aria-hidden="true" />
-              <span>{t('正在加载…')}</span>
-            </div>
-          </div>
-        </dialog>,
-        document.body,
-      )
-    : null;
+    if (!pending) {
+      setVisible(false);
+      return;
+    }
+    const timer = setTimeout(() => setVisible(true), 220);
+    return () => clearTimeout(timer);
+  }, [pending]);
+  useEffect(() => {
+    const element = dialog.current;
+    if (!writing || !visible || !element) return;
+    element.showModal();
+    return () => element.close();
+  }, [writing, visible]);
+  if (!visible || !pending) return null;
+  if (!writing) {
+    return <div className="request-progress" role="progressbar" aria-label={t('正在加载…')} />;
+  }
+  return createPortal(
+    <dialog
+      ref={dialog}
+      className="fullscreen-loading"
+      aria-label={t('正在处理…')}
+      onCancel={(event) => event.preventDefault()}
+    >
+      <div className="loading-card" role="status">
+        <span className="loading-spinner" aria-hidden="true" />
+        <span>{t('正在处理…')}</span>
+      </div>
+    </dialog>,
+    document.body,
+  );
 }

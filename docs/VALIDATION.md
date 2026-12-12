@@ -127,3 +127,48 @@ ORM 与真实结构已匹配字段、类型、精度、默认值、索引、外�
 - 新镜像数据库结构检查返回 `No new upgrade operations detected.`，无需迁移。容器通过 `docker compose up -d --no-build --wait --wait-timeout 90 app` 更新并达到 healthy，沿用服务器原有网络与数据卷。
 - 公网 `/api/health` 返回 `status: ok`，首页已引用 `index-BWXT5vhG.js`；公网 JS 与本地已验证构建的 SHA-256 一致（`d72a13c06b3f7115c5b9470e703c23afd4fe82e66b998b8b5903387840c968de`）。启动完成且日志无 ERROR、Traceback 或 CRITICAL。
 - 本次仅部署前端筛选变更，未对真实账目执行修改或删除。
+
+## 后端模块拆分（2026-11-06）
+
+- 后端拆分 `http/`、`models/`、`backup/` 和 `contracts/`，`main.py` 保留 ASGI 兼容入口；业务通配导入改为显式依赖，统一基础代码检查。职责及回归命令见 `backend/ARCHITECTURE.md`。
+- 25 项离线后端测试通过，覆盖 HTTP 安全、方法/状态码、Decimal 序列化、事务回滚、死锁重试、上传限制、ZIP 完整性与跨领域校验；Ruff 检查与格式检查通过。
+- 冻结并比对拆分前的 MySQL DDL、HTTP 路由、OpenAPI 与 MCP 契约，摘要一致；全部 15 张模型表仍使用唯一 `Base.metadata`。未执行迁移、DDL 或生产部署。
+- 本机配置的 MySQL 返回连接错误 2003；放开本机工具网络限制后的只读连接检查仍不可达。因此 12 项真实 MySQL 集成用例与 Alembic 在线比对未执行，不以离线结果替代。未创建替代数据库或修改现有环境配置。
+- 原 React 前端的 15 项测试通过，使用 `node --import tsx --test test/*.test.ts` 绕过测试启动器的本机 IPC 限制；类型检查及生产构建通过，保留原主包体积提示。
+
+## 自助注册与生产部署（2026-11-30）
+
+- 发布版本在独立 MySQL 8.0.45 数据库上通过 18 项后端回归，覆盖来源检查、密码强度、重名冲突、普通用户权限、会话 Cookie、退出及重新登录。
+- 网页端 15 项测试、TypeScript 检查和 Vite 构建通过。小程序 33 项测试、项目检查、Web 与微信小程序编译通过。
+- 生产数据库的 Alembic 版本为 `0002_icon_soft_delete`。候选镜像通过生产数据库只读结构检查，无需迁移。
+- 生产容器已更新并达到 `healthy`。公网 HTTPS 健康接口、新版网页资源及注册请求校验已通过。该公网检查未创建账号。
+- 镜像发布标签为 `register-d474189` 与 `latest`，摘要为 `sha256:084054626a3e33b862ec05260f133e107ccdfc96dfbb1d0f4d41393ed54ba5ed`。上一版镜像保留为 `rollback-before-register-20261130`。
+
+## 微信小程序登录（2026-11-30）
+
+- 独立 MySQL 8.0.45 已升级到 `0003_wechat_identity`，Alembic 结构比对通过。模拟微信服务响应，覆盖首次绑定、重复绑定冲突、跳过创建独立账号、会话续接和设置首个密码。
+- 后端全套 42 项回归通过，小程序 34 项测试、项目检查、Web 及微信编译通过。
+- 正式 AppID 与 AppSecret 待配置，本轮保留生产版本并只在独立测试库演练迁移。
+
+## Bearer Token 与跨域部署（2026-11-30）
+
+- 当前工作区 43 项后端回归和 33 项客户端测试通过，生产候选在独立 MySQL 上通过 19 项后端回归。覆盖 Token 签发、改密换发、退出撤销、跨域预检及 Cookie 来源校验。
+- 生产只读结构检查通过，容器切换后达到 `healthy`。公网通过登录和受保护 API 的跨域预检、无 Origin 的 Token 登录路径及无效令牌拒绝检查。公网检查未使用真实账号。
+- 发布源码为 `1780032`，镜像标签为 `token-47300c1` 与 `latest`，摘要为 `sha256:95791447222ffc8389404127036f69a1a7aa90dd766911be4f49b8a6cd252823`。上一版镜像保留为 `rollback-before-token-20261130`。
+
+## 2026-12-12 网页和后端离线回归
+
+| 检查 | 结果 |
+| --- | --- |
+| 仓库根目录 `npm test` | 网页 34 项通过 |
+| `npm run check` | TypeScript 检查通过 |
+| `npm --prefix frontend run build` | Vite 生产构建通过，图标库、助手、贵金属及管理页面按需加载 |
+| 在 `backend/` 运行 `python -m pytest -m "not mysql" -q` | 141 项通过。Starlette TestClient 报告一条 httpx 兼容性弃用提示 |
+| `ruff check app tests`、`ruff format --check app tests` | 通过 |
+| `python -m pytest -m mysql --collect-only -q` | 收集 17 项，未执行。当前本机 MySQL 以 1045 拒绝登录 |
+
+使用独立的无头 Chrome 会话在本机检查网页生产构建，通过浏览器拦截接口返回示例数据。网页在 320、390、1024、1420 像素宽度各检查了 15 种页面或状态。另查了中英文、繁体中文、长名称、八位小数、窄横屏、浏览器键盘操作与浅色偏好。
+
+重点复测首次新增、余额提交未确认后按项目和当天核对、转账与信用卡还款重试保持原编号及参数、筛选分页保留已有行、再次点击当前导航、日历切月及局部重试、计划新建与暂停、只读连接权限和隐藏解锁过期。
+
+离线后端回归覆盖路由分发、权限过滤、分页前值、重复请求、账本重算、定时计划与锁冲突、上传预览生命周期、MCP 和 OAuth。SQL 检查使用 MySQL 方言编译和受控返回值，真实数据库的事务、并发与跨用户集成仍待验证。本次没有运行迁移、发布服务或进行微信真机授权。

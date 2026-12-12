@@ -1,263 +1,24 @@
-# ZIP v9 备份：仅追加恢复；恢复前校验完整性、关联、配对金额和重复来源。
-import base64, hashlib, io, json, zipfile, secrets
-from uuid import uuid4, UUID
-from pathlib import Path
-from sqlalchemy import select, delete, update, or_
-from fastapi.responses import Response
-from .common import *
-from .models import *
-from .auth import Context
-from .queries import current_positions, rates
-from .schemas import PositionInput, RevisionInput, TransferInput, money, check_date
-from .calculation import movement_deltas
-from .icons import normalize, persist
-from .config import ROOT
+"""Validate backup relationships, decimal precision and paired transaction semantics."""
 
-FILES = [
-    "settings.json",
-    "currencies.json",
-    "accounts.json",
-    "assets.json",
-    "debts.json",
-    "history.json",
-    "links.json",
-    "rates.json",
-    "icons.json",
-    "transfers.json",
-    "schedules.json",
-]
-uploads = {}
+import base64
+import hashlib
+import io
+from uuid import UUID
 
+from fastapi import HTTPException
 
-def data(s, user_id):
-    r = Context(user_id, "", True)
-    u = s.get(User, user_id)
-    ps = current_positions(s, r, all_history=True)
-    positions = []
-    links = []
-    for p in ps:
-        p.pop("userId")
-        links.extend(
-            dict(sourceId=l["sourceId"], targetId=l["targetId"])
-            for l in p.pop("outgoing")
-        )
-        p["revisions"] = [
-            dict(
-                id=v["id"],
-                sequence=v["sequence"],
-                amount=decimal_string(v["amount"]),
-                date=business_time(v["effectiveDate"]),
-                notes=v["notes"],
-                reason=v["reason"],
-                createdAt=iso(v["createdAt"]),
-                updatedAt=iso(v["updatedAt"]),
-            )
-            for v in p["revisions"]
-        ]
-        positions.append(p)
-    rs = [
-        {k: v[k] for k in ("currency", "baseCurrency", "date", "rate", "source")}
-        for v in rates(s, r)
-    ]
-    for v in rs:
-        v["date"] = v["date"].isoformat()
-    icon_ids = [p["iconId"] for p in ps if p["iconId"]]
-    icons = [
-        dict(
-            id=i.id,
-            name=i.name,
-            shared=i.shared,
-            hash=i.hash,
-            image=base64.b64encode(i.data).decode(),
-        )
-        for i in s.scalars(
-            select(Icon).where(or_(Icon.ownerId == user_id, Icon.id.in_(icon_ids)))
-        )
-    ]
-    ts = []
-    for t in s.scalars(select(Transfer).where(Transfer.userId == user_id)):
-        v = row(t)
-        v.pop("userId")
-        v["date"] = business_time(v.pop("effectiveDate"))
-        ts.append(v)
-    plans = []
-    for t in s.scalars(select(Schedule).where(Schedule.userId == user_id)):
-        v = row(t)
-        v.pop("userId")
-        v["nextAt"] = business_time(v["nextAt"])
-        plans.append(v)
-    prices = []
-    for t in s.scalars(select(MetalPrice).where(MetalPrice.userId == user_id)):
-        v = row(t)
-        v.pop("id")
-        v.pop("userId")
-        v["date"] = v["date"].isoformat()
-        prices.append(v)
-    preferences = {
-        k: getattr(u, k)
-        for k in (
-            "showNotes",
-            "idleMinutes",
-            "sessionHours",
-            "requireHiddenPassword",
-            "includeIndependentAssets",
-        )
-    }
-    preferences.update(
-        hiddenMenus=list(filter(None, u.hiddenMenus.split(","))),
-        accountGroupOrder=u.accountGroupOrder or [],
-        overviewCards=u.overviewCards if u.overviewCards is not None else DEFAULT_CARDS,
-    )
-    currencies = list(
-        dict.fromkeys(
-            [u.baseCurrency]
-            + [p["currency"] for p in ps]
-            + [c for v in rs for c in (v["currency"], v["baseCurrency"])]
-        )
-    )
-    return serializable(
-        dict(
-            format="worthpath",
-            version=9,
-            exportedAt=iso(now()),
-            baseCurrency=u.baseCurrency,
-            preferences=preferences,
-            currencies=currencies,
-            positions=positions,
-            links=links,
-            rates=rs,
-            icons=icons,
-            transfers=ts,
-            schedules=plans,
-            metalPrices=prices,
-        )
-    )
-
-
-def fingerprint(b):
-    b = json.loads(json.dumps(b))
-    b.pop("exportedAt", None)
-    b["positions"].sort(key=lambda p: p["id"])
-    for p in b["positions"]:
-        p["revisions"].sort(key=lambda v: v["id"])
-    b["links"].sort(key=lambda v: v["sourceId"] + v["targetId"])
-    b["rates"].sort(key=lambda v: v["currency"] + v["baseCurrency"] + v["date"])
-    b["metalPrices"].sort(key=lambda v: v["metalType"] + v["currency"] + v["date"])
-    b["currencies"].sort()
-    for key in ("icons", "transfers", "schedules"):
-        b[key].sort(key=lambda v: v["id"])
-    return digest(json.dumps(b, ensure_ascii=False, separators=(",", ":")))
-
-
-def pack(b):
-    metadata = [
-        {k: v for k, v in p.items() if k != "revisions"} for p in b["positions"]
-    ]
-    contents = {
-        "settings.json": {
-            k: b[k] for k in ("baseCurrency", "preferences", "metalPrices")
-        },
-        "currencies.json": b["currencies"],
-        "history.json": [
-            {**v, "positionId": p["id"]} for p in b["positions"] for v in p["revisions"]
-        ],
-    }
-    for name, kind in (
-        ("accounts.json", "account"),
-        ("assets.json", "asset"),
-        ("debts.json", "debt"),
-    ):
-        contents[name] = [p for p in metadata if p["kind"] == kind]
-    for key in ("links", "rates", "icons", "transfers", "schedules"):
-        contents[key + ".json"] = b[key]
-    raw = {
-        name: json.dumps(contents[name], ensure_ascii=False, indent=2).encode()
-        for name in FILES
-    }
-    raw["manifest.json"] = json.dumps(
-        dict(
-            format="worthpath",
-            version=9,
-            exportedAt=b["exportedAt"],
-            files=[
-                dict(name=name, sha256=hashlib.sha256(raw[name]).hexdigest())
-                for name in FILES
-            ],
-        ),
-        indent=2,
-    ).encode()
-    output = io.BytesIO()
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        for name, value in raw.items():
-            z.writestr(name, value)
-    return output.getvalue()
-
-
-def unpack(payload):
-    try:
-        with zipfile.ZipFile(
-            io.BytesIO(payload) if isinstance(payload, bytes) else payload
-        ) as z:
-            entries = z.infolist()
-            names = [i.filename for i in entries]
-            if (
-                len(names) != 12
-                or set(names) != set(FILES + ["manifest.json"])
-                or sum(i.file_size for i in entries) > 1024**3
-                or any(i.flag_bits & 1 for i in entries)
-            ):
-                raise ValueError()
-            raw = {n: z.read(n) for n in names}
-        manifest = json.loads(raw["manifest.json"])
-        if (
-            set(manifest) != {"format", "version", "exportedAt", "files"}
-            or manifest["format"] != "worthpath"
-            or manifest["version"] != 9
-        ):
-            raise ValueError()
-        if len(manifest["files"]) != 11 or {
-            x["name"] for x in manifest["files"]
-        } != set(FILES):
-            raise ValueError()
-        for entry in manifest["files"]:
-            if hashlib.sha256(raw[entry["name"]]).hexdigest() != entry["sha256"]:
-                raise ValueError()
-        loaded = {n: json.loads(v.decode("utf8")) for n, v in raw.items()}
-        settings = loaded["settings.json"]
-        if set(settings) != {"baseCurrency", "preferences", "metalPrices"}:
-            raise ValueError()
-        ps = []
-        for filename, kind in zip(
-            ("accounts.json", "assets.json", "debts.json"), ("account", "asset", "debt")
-        ):
-            for p in loaded[filename]:
-                if p["kind"] != kind or "revisions" in p:
-                    raise ValueError()
-                ps.append(p)
-        grouped = {p["id"]: [] for p in ps}
-        for rev in loaded["history.json"]:
-            position_id = rev.pop("positionId")
-            if position_id not in grouped:
-                raise ValueError()
-            grouped[position_id].append(rev)
-        for p in ps:
-            p["revisions"] = grouped[p["id"]]
-        return dict(
-            format="worthpath",
-            version=9,
-            exportedAt=manifest["exportedAt"],
-            **settings,
-            currencies=loaded["currencies.json"],
-            positions=ps,
-            **{
-                k: loaded[k + ".json"]
-                for k in ("links", "rates", "icons", "transfers", "schedules")
-            },
-        )
-    except Exception:
-        fail(
-            "备份 ZIP 无效：仅接受当前 v9 格式，不支持旧备份。请检查 JSON 文件、完整性及文件大小（上传 512 MB，解压总计 1 GB；不限制记录条数）"
-        )
+from ..calculation import movement_deltas
+from ..common import CURRENCIES, DEFAULT_CARDS, PAIRED, dec, fail
+from ..icons import normalize
+from ..models import Position
+from ..schemas import (
+    PositionInput,
+    RevisionInput,
+    ScheduleInput,
+    TransferInput,
+    check_date,
+    money,
+)
 
 
 def _validate(b):
@@ -439,7 +200,7 @@ def _validate(b):
             or p.get("autoValuation")
             or p.get("metalCostPerGram") is not None
         ):
-            from .metals import config
+            from ..metals import config
 
             if p["kind"] != "asset" or p["category"] != "gold":
                 fail("贵金属估价关联无效")
@@ -559,11 +320,9 @@ def _validate(b):
         ):
             fail("重复汇率或汇率无效")
         seen.add(key)
-    from .schedules import parse
-
     seen = set()
     for plan in b["schedules"]:
-        parse(
+        ScheduleInput.parse(
             {
                 k: plan[k]
                 for k in (

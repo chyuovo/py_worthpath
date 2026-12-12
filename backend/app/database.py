@@ -2,8 +2,10 @@
 """Single SQLAlchemy transaction boundary; never runs schema DDL at startup."""
 
 from contextlib import contextmanager
+
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
+
 from .config import db_url
 
 engine = create_engine(

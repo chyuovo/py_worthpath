@@ -1,16 +1,17 @@
 import { t as tr } from './i18n';
 import { useEffect, useState, useRef } from 'react';
-import { api } from './api';
+import { api, iconUrl } from './api';
 import { useToast } from './Toast';
 type Icon = { id: string; name: string; shared: boolean };
-export const iconUrl = (id: string) => '/api/icons/' + encodeURIComponent(id) + '/image';
 export function IconLibrary({
   initialId,
   picker = false,
+  readOnly = false,
   onSelect,
 }: {
   initialId?: string | null;
   picker?: boolean;
+  readOnly?: boolean;
   onSelect?: (id: string) => void;
 }) {
   const [selected, select] = useState(initialId || ''),
@@ -138,6 +139,7 @@ export function IconLibrary({
         {tr('搜索图标名称')}
         <input
           type="search"
+          autoFocus={picker}
           value={q}
           placeholder={tr('例如：工商银行、支付宝')}
           onChange={(e) => {
@@ -174,7 +176,9 @@ export function IconLibrary({
               ),
             )}
           </div>
-          {!items.length && <p>{tr('没有匹配图标，可以在下方上传。')}</p>}
+          {!items.length && (
+            <p>{tr(readOnly ? '没有匹配图标' : '没有匹配图标，可以在下方上传。')}</p>
+          )}
           <div className="icon-pagination">
             <span>
               {tr('共')}
@@ -204,41 +208,43 @@ export function IconLibrary({
           {tr('应用所选图标')}
         </button>
       )}
-      <details className="icon-upload">
-        <summary>{tr('上传我的图标 / 导入共享图标')}</summary>
-        <label>
-          {tr('图标名称（共享时必须含中文）')}
-          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
-        </label>
-        <label>
-          {tr('图片文件（PNG、JPG、WebP，最大 2 MB）')}
-          <input ref={file} type="file" accept="image/png,image/jpeg,image/webp" />
-        </label>
-        <label className="check-line">
-          <input
-            type="checkbox"
-            checked={shared}
-            onChange={(e) => {
-              setShared(e.target.checked);
-              setConfirmed(false);
-            }}
-          />
-          {tr('发布到共享图标库')}
-        </label>
-        {shared && (
+      {!readOnly && (
+        <details className="icon-upload">
+          <summary>{tr('上传我的图标 / 导入共享图标')}</summary>
+          <label>
+            {tr('图标名称（共享时必须含中文）')}
+            <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
+          </label>
+          <label>
+            {tr('图片文件（PNG、JPG、WebP，最大 2 MB）')}
+            <input ref={file} type="file" accept="image/png,image/jpeg,image/webp" />
+          </label>
           <label className="check-line">
             <input
               type="checkbox"
-              checked={confirmed}
-              onChange={(e) => setConfirmed(e.target.checked)}
+              checked={shared}
+              onChange={(e) => {
+                setShared(e.target.checked);
+                setConfirmed(false);
+              }}
             />
-            {tr('确认此图片可公开，所有用户均可搜索并复用；已发布图标会保留供他人使用')}
+            {tr('发布到共享图标库')}
           </label>
-        )}
-        <button className="primary" type="button" disabled={busy} onClick={() => void upload()}>
-          {busy ? tr('正在上传…') : shared ? tr('导入共享图标') : tr('上传私有图标')}
-        </button>
-      </details>
+          {shared && (
+            <label className="check-line">
+              <input
+                type="checkbox"
+                checked={confirmed}
+                onChange={(e) => setConfirmed(e.target.checked)}
+              />
+              {tr('确认此图片可公开，所有用户均可搜索并复用；已发布图标会保留供他人使用')}
+            </label>
+          )}
+          <button className="primary" type="button" disabled={busy} onClick={() => void upload()}>
+            {busy ? tr('正在上传…') : shared ? tr('导入共享图标') : tr('上传私有图标')}
+          </button>
+        </details>
+      )}
     </section>
   );
 }

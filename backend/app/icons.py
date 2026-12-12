@@ -1,12 +1,16 @@
 # 图标处理：兼容静态图片、白底透明化、私有共享权限和本地持久化。
-import io, hashlib, os, re
+import hashlib
+import io
+import os
+import re
 from pathlib import Path
+
 from PIL import Image, ImageOps
-from sqlalchemy import select, or_, func
-from fastapi.responses import Response
-from .common import *
-from .models import Icon
+from sqlalchemy import func, or_, select
+
+from .common import fail, one
 from .config import ROOT
+from .models import Icon
 
 
 def normalize(data, preserve_white=False):
@@ -100,40 +104,34 @@ def visible(s, r, id):
     return icon
 
 
-def dispatch(s, r, request, response, body):
-    path = request.scope["route"].path
-    if path == "/api/icons":
-        q = request.query_params.get("q", "").strip()
-        try:
-            page = int(request.query_params.get("page", 1))
-            assert 1 <= page <= 100000 and len(q) <= 100
-        except (ValueError, AssertionError):
-            fail("图标查询参数无效")
-        where = [
-            Icon.deletedAt.is_(None),
-            or_(Icon.shared.is_(True), Icon.ownerId == r.userId),
-            Icon.name.contains(q, autoescape=True),
-        ]
-        items = s.scalars(
-            select(Icon)
-            .where(*where)
-            .order_by(Icon.name, Icon.id)
-            .offset((page - 1) * 60)
-            .limit(60)
-        )
-        return dict(
-            items=[dict(id=i.id, name=i.name, shared=i.shared) for i in items],
-            total=s.scalar(select(func.count()).select_from(Icon).where(*where)),
-            page=page,
-        )
-    if path == "/api/icons/{id}/image":
-        icon = visible(s, r, request.path_params["id"])
-        persist(icon.hash, bytes(icon.data))
-        return Response(
-            bytes(icon.data),
-            media_type="image/png",
-            headers={"X-Content-Type-Options": "nosniff"},
-        )
-    if path == "/api/icons/upload":
-        return upload(s, r, body)
-    return NotImplemented
+def list_icons(s, r, query):
+    q = query.get("q", "").strip()
+    try:
+        page = int(query.get("page", 1))
+        if not 1 <= page <= 100000 or len(q) > 100:
+            raise ValueError
+    except (ValueError, TypeError):
+        fail("图标查询参数无效")
+    where = [
+        Icon.deletedAt.is_(None),
+        or_(Icon.shared.is_(True), Icon.ownerId == r.userId),
+        Icon.name.contains(q, autoescape=True),
+    ]
+    items = s.scalars(
+        select(Icon)
+        .where(*where)
+        .order_by(Icon.name, Icon.id)
+        .offset((page - 1) * 60)
+        .limit(60)
+    )
+    return dict(
+        items=[dict(id=i.id, name=i.name, shared=i.shared) for i in items],
+        total=s.scalar(select(func.count()).select_from(Icon).where(*where)),
+        page=page,
+    )
+
+
+def image(s, r, icon_id):
+    icon = visible(s, r, icon_id)
+    persist(icon.hash, bytes(icon.data))
+    return bytes(icon.data)

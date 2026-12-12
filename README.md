@@ -2,15 +2,24 @@
 
 WorthPath 是一款个人资产与净值管理应用，支持账户、资产、负债、转账、借贷还款和历史记录管理，并提供图表、数据备份及 MCP 集成，帮助你持续了解个人财务状况。
 
-WorthPath 使用 Python FastAPI、SQLAlchemy、Alembic 和 MySQL，前端使用 React。当前项目独立运行，不再提供旧项目数据库接管工具。
+WorthPath 使用 Python FastAPI、SQLAlchemy、Alembic 和 MySQL，网页端使用 React。当前项目独立运行，不再提供旧项目数据库接管工具。
 
-账户、资产和债务列表默认隐藏归档项目，可点击“显示归档项目”查看，再点击“隐藏归档项目”收起；切换列表或重新登录后默认隐藏。快速记账同样支持此筛选，归档项目仍按原规则计入总览。
+## 日常操作
 
-## 两个独立项目
+网页默认采用浅色界面，可在设置中改为深色或跟随系统。首次使用时，在总览添加第一个账户，选好币种并填写初始余额。
+
+- **记余额**　从总览选择账户，填写变更后的余额。连续记账可筛选今天未记或本月未还的账户。若提交结果不确定，先点「查看该项目当天的记录」核对，再决定是否继续。
+- **转账与还款**　同币种自动同步到账额，跨币种填写实际到账额。网络中断时保留原请求编号和参数，重试沿用原请求。
+- **查账**　在变化记录中按项目和北京时间筛选，点开明细查看原值、余额和增减额。总览「最近变化」显示每次变更对净值的增减方向。缺失估值或汇率的日期在趋势图中保留断点。
+- **管理项目**　账户、资产、债务以及快速记账默认隐藏归档项目，展开后可查看。归档项目仍按原规则计入总览。隐藏菜单和金额显隐属于显示偏好，查看受保护项目仍需验证密码。
+
+可从网页登录页注册。填写账号和密码，注册成功后直接进入资产总览。自助注册创建普通用户，密码至少 10 个字符且最多 72 字节。
+
+## 独立项目
 
 - `frontend/`：React 19、Vite 7，独立 package.json、pnpm-lock.yaml 和 .env。
 - `backend/`：FastAPI、SQLAlchemy 2、Alembic，独立 pyproject.toml、uv.lock 和 .env。
-- 两端只通过 HTTP 通信；前端不读取后端 .env，后端不需要 Node.js、pnpm 或前端源码。
+- 各客户端与后端只通过 HTTP 通信；前端不读取后端 .env，后端不需要 Node.js、pnpm 或前端源码。
 - `docs/DATABASE.md`：数据库维护及已停用表的手动清理说明。
 - Docker 打包与部署命令见 [docs/DOCKER.md](docs/DOCKER.md)，单镜像内置前端 dist，由 FastAPI 统一托管，宿主机 Nginx 只做 HTTPS 代理，MySQL 外置。
 
@@ -66,7 +75,7 @@ uv run python scripts/seed_icons.py
 uv run python scripts/run.py
 ```
 
-历史基线保持不变；当前业务使用 15 张表，基线中已停用的 AgentPolicy 按 docs/DATABASE.md 手动清理。首次启动仅在不存在管理员时初始化，要求显式配置 ADMIN_USERNAME 和强 ADMIN_PASSWORD，并保留首次登录必须改密流程；不会回退到公开默认密码，也不会覆盖已有账号。空库实际建表和数据库整库恢复的验证边界见 docs/VALIDATION.md。
+历史基线保持不变；当前业务使用 16 张表，基线中已停用的 AgentPolicy 按 docs/DATABASE.md 手动清理。首次启动仅在不存在管理员时初始化，要求显式配置 ADMIN_USERNAME 和强 ADMIN_PASSWORD，并保留首次登录必须改密流程；不会回退到公开默认密码，也不会覆盖已有账号。空库实际建表和数据库整库恢复的验证边界见 docs/VALIDATION.md。
 
 ## 后续修改字段
 
@@ -98,23 +107,23 @@ uv run python scripts/database.py verify .\backups\YOUR_BACKUP.sql.gz
 
 ## 测试
 
-先启动后端，然后在另一个后端终端执行：
+安装各子项目依赖后，在仓库根目录执行以下离线检查。
 
-```powershell
-cd E:\py_worthpath\backend
-uv run pytest -q
-uv run alembic check
+```sh
+npm test
+npm run check
+npm --prefix frontend run build
+cd backend
+uv run pytest -m "not mysql" -q
+uv run ruff check app tests
+uv run ruff format --check app tests
 ```
 
-对临时端口的后端测试时设置 TEST_API_URL，例如 `$env:TEST_API_URL = 'http://127.0.0.1:3101/api'`。测试使用真实 MySQL，只创建和清理专用临时用户及其数据。
+真实 MySQL 验收需要配置可用的测试库并启动指向同一数据库的 API。可用 `TEST_API_URL` 指定临时验收实例，例如 `http://127.0.0.1:3101/api`。在 `backend/` 下执行以下命令。
 
-前端：
-
-```powershell
-cd E:\py_worthpath\frontend
-pnpm test
-pnpm typecheck
-pnpm build
+```sh
+uv run pytest -m mysql -q
+uv run alembic check
 ```
 
 Git 提交前：

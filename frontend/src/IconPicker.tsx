@@ -1,7 +1,8 @@
 import { t as tr } from './i18n';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { IconLibrary, iconUrl } from './IconLibrary';
+import { IconLibrary } from './DeferredPanels';
+import { iconUrl } from './api';
 export function IconPicker({ initialId }: { initialId?: string | null }) {
   const [id, setId] = useState(initialId || ''),
     [open, setOpen] = useState(false);

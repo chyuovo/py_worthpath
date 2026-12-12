@@ -15,6 +15,13 @@ ROUTES = [
     {"method": "GET", "path": "/api/health", "source": "apps/api/src/auth.ts"},
     {"method": "POST", "path": "/api/auth/register", "source": "apps/api/src/auth.ts"},
     {"method": "POST", "path": "/api/auth/login", "source": "apps/api/src/auth.ts"},
+    {"method": "GET", "path": "/api/auth/wechat", "source": "app/wechat.py"},
+    {"method": "POST", "path": "/api/auth/wechat", "source": "app/wechat.py"},
+    {
+        "method": "POST",
+        "path": "/api/auth/wechat/credentials",
+        "source": "app/wechat.py",
+    },
     {"method": "GET", "path": "/api/auth/me", "source": "apps/api/src/auth.ts"},
     {
         "method": "PATCH",
@@ -223,8 +230,10 @@ ROUTES = [
 ]
 
 # 管理后台共享图标：仅管理员可下架和恢复，不物理删除图片。
-ROUTES.extend([
-    {"method": "GET", "path": "/api/admin/icons"},
-    {"method": "DELETE", "path": "/api/admin/icons/:id"},
-    {"method": "POST", "path": "/api/admin/icons/:id/restore"},
-])
+ROUTES.extend(
+    [
+        {"method": "GET", "path": "/api/admin/icons"},
+        {"method": "DELETE", "path": "/api/admin/icons/:id"},
+        {"method": "POST", "path": "/api/admin/icons/:id/restore"},
+    ]
+)

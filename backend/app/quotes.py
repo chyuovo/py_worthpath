@@ -1,10 +1,11 @@
 # 公共行情调度：按日去重；后台任务使用独立事务，不携带用户信息请求第三方。
 import threading
 from concurrent.futures import ThreadPoolExecutor
+
+from .auth import Context
 from .common import today
 from .config import flag
 from .database import transaction
-from .auth import Context
 
 _lock = threading.Lock()
 _attempts = {}
@@ -29,7 +30,7 @@ def daily(user_id, kind):
 
     def work():
         try:
-            from . import settings, metals
+            from . import metals, settings
 
             with transaction(write=True) as s:
                 (settings.refresh if kind == "rates" else metals.refresh)(
@@ -47,7 +48,9 @@ def daily(user_id, kind):
 
 async def hourly():
     import asyncio
+
     from sqlalchemy import select
+
     from .models import User
 
     while True:

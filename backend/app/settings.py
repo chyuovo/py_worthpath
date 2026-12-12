@@ -1,8 +1,11 @@
 # 用户设置和公共日汇率：不向外部服务发送用户身份、账户或金额。
+from datetime import date, timedelta
+
 from sqlalchemy import select, update
-from .models import User, Session, ExchangeRate
-from .common import *
+
 from . import auth
+from .common import CURRENCIES, DEFAULT_CARDS, dec, fail, fixed, iso, now, one, today
+from .models import ExchangeRate, Position, Session, User
 from .schemas import money
 
 STATUS = {}
@@ -111,7 +114,11 @@ def update_settings(s, r, body, response=None, request=None):
     if "sessionHours" in body:
         expires = now() + timedelta(hours=body["sessionHours"])
         s.get(Session, r.sessionId).expiresAt = expires
-        if not r.agent and response is not None:
+        if (
+            not r.agent
+            and response is not None
+            and not auth.uses_bearer(request.headers)
+        ):
             auth.cookie(response, request.cookies["wp_session"], expires)
     from .quotes import invalidate
 
@@ -123,7 +130,9 @@ PUBLIC_RATES = "https://api.frankfurter.dev/v2/rates?base=USD&quotes=CNY,HKD,EUR
 
 
 def refresh(s, r):
-    import httpx, json
+    import json
+
+    import httpx
 
     u = s.get(User, r.userId)
     ps = s.scalars(
@@ -189,19 +198,3 @@ def refresh(s, r):
             message="自动汇率更新失败，原币和已有汇率已保留，请稍后重试",
         )
         fail("汇率更新失败，原币金额和已有汇率已保留；可稍后重试或手动录入", 502)
-
-
-from .models import Position
-
-
-def dispatch(s, r, request, response, body):
-    path = request.scope["route"].path
-    if path == "/api/settings":
-        return (
-            settings(s, r, request.query_params.get("rates"))
-            if request.method == "GET"
-            else update_settings(s, r, body, response, request)
-        )
-    if path == "/api/rates/refresh":
-        return refresh(s, r)
-    return NotImplemented

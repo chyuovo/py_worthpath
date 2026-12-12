@@ -1,11 +1,28 @@
 # MCP 与 HTTP 复用业务服务；分页、金额和隐藏权限遵守相同规则。
-from types import SimpleNamespace
+from collections.abc import Callable
 from copy import deepcopy
-from jsonschema import Draft202012Validator, validators, FormatChecker
-from fastapi.responses import JSONResponse
-from .common import *
-from . import oauth, portfolio, transfers, queries
+from dataclasses import dataclass
+from types import MappingProxyType
+
+from jsonschema import Draft202012Validator, FormatChecker, validators
+from sqlalchemy.orm import Session
+
+from . import (
+    agent_files,
+    calendar,
+    icons,
+    metals,
+    oauth,
+    portfolio,
+    queries,
+    schedules,
+    settings,
+    transfers,
+)
+from .auth import Context
+from .common import fail, today
 from .mcp_contracts import CONTRACTS
+from .models import AgentGrant
 
 TOOLS = {t["name"]: t for t in CONTRACTS["tools"]}
 
@@ -28,6 +45,9 @@ def validate(name, params):
         fail("未知工具")
     if not isinstance(params, dict):
         fail("工具参数必须为对象")
+    # PATCH defaults in the published schema support older callers. Validate
+    # against them, but never treat an omitted field as an instruction to clear it.
+    submitted = params.get("data") if name == "position_update" else None
     params = deepcopy(params)
     errors = list(
         Validator(
@@ -36,6 +56,8 @@ def validate(name, params):
     )
     if errors:
         fail("；".join(".".join(map(str, e.path)) + ": " + e.message for e in errors))
+    if isinstance(submitted, dict):
+        params["data"] = {key: params["data"][key] for key in submitted}
     return params
 
 
@@ -49,96 +71,108 @@ def page(items, p):
     )
 
 
-ROUTES = {
-    "position_get": ("GET", "/api/positions/{id}"),
-    "position_create": ("POST", "/api/positions"),
-    "position_update": ("PATCH", "/api/positions/{id}"),
-    "balance_record": ("POST", "/api/positions/{id}/revisions"),
-    "history_update": ("PUT", "/api/positions/{id}/revisions/{revisionId}"),
-    "history_delete": ("DELETE", "/api/positions/{id}/revisions/{revisionId}"),
-    "debt_links_set": ("PUT", "/api/positions/{id}/links"),
-    "trend_get": ("GET", "/api/trend"),
-    "movements_list": ("GET", "/api/transfers"),
-    "movement_by_revision": ("GET", "/api/transfers/revision/{revisionId}"),
-    "movement_create": ("POST", "/api/transfers"),
-    "movement_update": ("PUT", "/api/transfers/{id}"),
-    "movement_delete": ("DELETE", "/api/transfers/{id}"),
-    "calendar_month": ("GET", "/api/calendar"),
-    "calendar_day": ("GET", "/api/calendar/day"),
-    "schedules_list": ("GET", "/api/schedules"),
-    "schedule_create": ("POST", "/api/schedules"),
-    "schedule_update": ("PUT", "/api/schedules/{id}"),
-    "schedule_toggle": ("PATCH", "/api/schedules/{id}"),
-    "schedule_delete": ("DELETE", "/api/schedules/{id}"),
-    "schedules_run": ("POST", "/api/schedules/run"),
-    "settings_get": ("GET", "/api/settings"),
-    "settings_update": ("PATCH", "/api/settings"),
-    "metal_holding_create": ("POST", "/api/metals/holdings"),
-    "metals_prices": ("GET", "/api/metals"),
-    "metal_configure": ("PUT", "/api/metals/{id}"),
-    "metal_value": ("POST", "/api/metals/{id}/value"),
-    "icons_list": ("GET", "/api/icons"),
-}
+@dataclass(frozen=True, slots=True)
+class ToolContext:
+    session: Session
+    user: Context
+    grant: AgentGrant
+
+
+def _positions(ctx: ToolContext, params):
+    rows = portfolio.list_positions(ctx.session, ctx.user, params.get("kind"))
+    matches = [
+        row
+        for row in rows
+        if (not params.get("q") or params["q"] in row["name"])
+        and all(
+            key not in params or params[key] == row[key]
+            for key in ("archived", "side", "currency", "groupName")
+        )
+    ]
+    matches.sort(
+        key=lambda row: (
+            row["name"] if params.get("order") == "name" else "",
+            row["id"],
+        )
+    )
+    return page(matches, params)
+
+
+def _with_page(data, params):
+    return {**data, **page(data["items"], params)}
+
+
+# Each adapter accepts validated tool parameters. HTTP routes independently
+# adapt their own input to these same services, with no synthetic request.
+ToolHandler = Callable[[ToolContext, dict], object]
+HANDLERS: MappingProxyType[str, ToolHandler] = MappingProxyType(
+    {
+        "positions_list": _positions,
+        "position_get": lambda c, p: portfolio.detail(c.session, c.user, p["id"]),
+        "position_create": lambda c, p: portfolio.create(c.session, c.user, p),
+        "position_update": lambda c, p: portfolio.edit(
+            c.session, c.user, p["id"], p["data"]
+        ),
+        "balance_record": lambda c, p: portfolio.revise(
+            c.session, c.user, p["id"], p["data"]
+        ),
+        "history_list": lambda c, p: queries.history(c.session, c.user, p),
+        "history_update": lambda c, p: portfolio.revise(
+            c.session, c.user, p["id"], p["data"], p["revisionId"]
+        ),
+        "history_delete": lambda c, p: portfolio.delete_revision(
+            c.session, c.user, p["id"], p["revisionId"]
+        ),
+        "debt_links_set": lambda c, p: portfolio.links(
+            c.session, c.user, p["id"], {"targetIds": p["targetIds"]}
+        ),
+        "overview_get": lambda c, p: _with_page(
+            portfolio.overview(c.session, c.user), p
+        ),
+        "trend_get": lambda c, p: portfolio.trend_data(c.session, c.user, p),
+        "movements_list": lambda c, p: transfers.list_transfers(c.session, c.user, p),
+        "movement_by_revision": lambda c, p: transfers.by_revision(
+            c.session, c.user, p["revisionId"]
+        ),
+        "movement_create": lambda c, p: transfers.execute(c.session, c.user, p),
+        "movement_update": lambda c, p: transfers.change(
+            c.session, c.user, p["id"], p["data"]
+        ),
+        "movement_delete": lambda c, p: transfers.change(
+            c.session, c.user, p["id"], None
+        ),
+        "calendar_month": lambda c, p: calendar.month_summary(
+            c.session, c.user, p.get("month", today()[:7])
+        ),
+        "calendar_day": lambda c, p: _with_page(
+            calendar.day_summary(c.session, c.user, p.get("date", today())), p
+        ),
+        "schedules_list": lambda c, p: page(schedules.list_plans(c.session, c.user), p),
+        "schedule_create": lambda c, p: schedules.create(c.session, c.user, p),
+        "schedule_update": lambda c, p: schedules.replace(
+            c.session, c.user, p["id"], p["data"]
+        ),
+        "schedule_toggle": lambda c, p: schedules.toggle(
+            c.session, c.user, p["id"], {"enabled": p["enabled"]}
+        ),
+        "schedule_delete": lambda c, p: schedules.remove(c.session, c.user, p["id"]),
+        "schedules_run": lambda c, p: schedules.run(c.session, c.user, True),
+        "settings_get": lambda c, p: settings.settings(c.session, c.user, "true"),
+        "settings_update": lambda c, p: settings.update_settings(c.session, c.user, p),
+        "metal_holding_create": lambda c, p: metals.create_holding(
+            c.session, c.user, p
+        ),
+        "metals_prices": lambda c, p: metals.prices(c.session, c.user),
+        "metal_configure": lambda c, p: metals.configure_holding(
+            c.session, c.user, p["id"], p["data"]
+        ),
+        "metal_value": lambda c, p: metals.value(c.session, c.user, p["id"], True),
+        "icons_list": lambda c, p: icons.list_icons(c.session, c.user, p),
+        "icon_publish": lambda c, p: agent_files.publish(c.session, c.grant, p),
+    }
+)
 
 
 def run(s, g, name, p):
-    r = oauth.context(s, g, TOOLS[name]["scope"] != "read")
-    if name == "positions_list":
-        rows = portfolio.list_positions(s, r, p.get("kind"))
-        rows = [
-            v
-            for v in rows
-            if (not p.get("q") or p["q"] in v["name"])
-            and all(
-                k not in p or p[k] == v[k]
-                for k in ("archived", "side", "currency", "groupName")
-            )
-        ]
-        rows.sort(
-            key=lambda v: (v["name"] if p.get("order") == "name" else "", v["id"])
-        )
-        return page(rows, p)
-    if name == "overview_get":
-        v = portfolio.overview(s, r)
-        return {**v, **page(v["items"], p)}
-    if name == "history_list":
-        return queries.history(s, r, p)
-    if name == "icon_publish":
-        from .agent_files import publish
-
-        return publish(s, g, p)
-    if name == "schedules_run":
-        from .schedules import run
-
-        return run(s, r, True)
-    from .main import dispatch
-
-    method, path = ROUTES[name]
-    path_params = {key: p[key] for key in ("id", "revisionId") if key in p}
-    query = {
-        key: str(value).lower() if isinstance(value, bool) else str(value)
-        for key, value in p.items()
-        if key not in ("id", "revisionId", "offset", "data")
-    }
-    if name in ("calendar_day", "schedules_list"):
-        query = {k: v for k, v in query.items() if k not in ("limit", "offset")}
-    if name == "settings_get":
-        query = {"rates": "true"}
-    body = p.get("data", p)
-    if name == "debt_links_set":
-        body = {"targetIds": p["targetIds"]}
-    if name == "schedule_toggle":
-        body = {"enabled": p["enabled"]}
-    req = SimpleNamespace(
-        method=method,
-        path_params=path_params,
-        query_params=query,
-        scope={"route": SimpleNamespace(path=path)},
-        cookies={},
-    )
-    value = dispatch(s, r, req, JSONResponse(None), body)
-    if name in ("calendar_day", "schedules_list"):
-        if isinstance(value, list):
-            return page(value, p)
-        return {**value, **page(value["items"], p)}
-    return value
+    user = oauth.context(s, g, TOOLS[name]["scope"] != "read")
+    return HANDLERS[name](ToolContext(s, user, g), p)

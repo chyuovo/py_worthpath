@@ -73,4 +73,6 @@ docker compose up -d --no-build app
 
 共享图标管理：电脑端主菜单进入“管理员后台”，可搜索、按状态筛选、软删除和恢复。下架不删除图片，不影响已有账户显示，普通用户无法管理。手机端保留设置分类中的入口。
 
-本次版本 `0002_icon_soft_delete` 仅为 Icon 表新增可空的 deletedAt 字段与查询索引；首次使用新镜像前必须按上面命令备份并执行 upgrade，不能用 stamp 跳过。备份命令会自动验证 gzip、摘要与表数据条数；失败时停止更新。
+共享图标迁移 `0002_icon_soft_delete` 为 Icon 表新增可空的 deletedAt 字段与查询索引。微信登录迁移 `0003_wechat_identity` 新增微信账号绑定表。首次使用含新迁移的镜像前，按上面的命令备份并执行 upgrade。备份命令会自动验证 gzip、摘要与表数据条数；失败时停止更新。
+
+启用微信登录时，在服务器的 `.env.docker` 填写 `WECHAT_APP_ID` 和 `WECHAT_APP_SECRET`，并为小程序配置相同的 AppID 和 HTTPS request 合法域名。后端根据这两个环境变量判断微信入口是否可用。

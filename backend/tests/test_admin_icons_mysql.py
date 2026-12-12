@@ -9,18 +9,21 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import delete
 
-from app import main
 from app.auth import hash_password
 from app.common import today
 from app.database import transaction
+from app.http.application import create_app
 from app.models import Icon, User
+
+pytestmark = pytest.mark.mysql
 
 
 @pytest.fixture
 def icon_clients(monkeypatch, tmp_path):
     monkeypatch.setenv("API_ALLOWED_HOSTS", "testserver")
     monkeypatch.setenv("ICON_STORAGE_DIR", str(tmp_path / "icons"))
-    monkeypatch.setattr(main, "origins", ["http://localhost:5173"])
+    monkeypatch.setenv("WEB_ORIGIN", "http://localhost:5173")
+    app = create_app()
     clients, users, icon_ids = [], [], []
     try:
         for role in ("admin", "user", "readonly"):
@@ -39,7 +42,7 @@ def icon_clients(monkeypatch, tmp_path):
                 s.flush()
                 users.append(user.id)
             # 不进入 lifespan，不启动行情、清理或其他后台任务；认证和接口使用真实数据库。
-            client = TestClient(main.app, headers={"Origin": "http://localhost:5173"})
+            client = TestClient(app, headers={"Origin": "http://localhost:5173"})
             clients.append(client)
             assert (
                 client.post(

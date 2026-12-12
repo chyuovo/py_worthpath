@@ -4,6 +4,7 @@ from sqlalchemy import func, select
 from .admin import require_admin
 from .common import fail, now
 from .models import Icon
+from .pagination import offset_page
 
 
 def summary(icon):
@@ -15,41 +16,37 @@ def summary(icon):
     }
 
 
-def dispatch(s, r, request, response, body):
-    path = request.scope["route"].path
-    if not path.startswith("/api/admin/icons"):
-        return NotImplemented
+def list_shared(s, r, query):
     require_admin(s, r)
-    if request.method == "GET":
-        q = request.query_params.get("q", "").strip()
-        status = request.query_params.get("status", "active")
-        try:
-            offset = int(request.query_params.get("offset", 0))
-            limit = int(request.query_params.get("limit", 50))
-            assert offset >= 0 and 1 <= limit <= 100 and len(q) <= 100
-            assert status in ("active", "deleted", "all")
-        except (ValueError, AssertionError):
-            fail("图标查询参数无效")
-        where = [Icon.shared.is_(True), Icon.name.contains(q, autoescape=True)]
-        if status != "all":
-            where.append(
-                Icon.deletedAt.is_(None)
-                if status == "active"
-                else Icon.deletedAt.is_not(None)
-            )
-        items = s.scalars(
-            select(Icon)
-            .where(*where)
-            .order_by(Icon.name, Icon.id)
-            .offset(offset)
-            .limit(limit)
+    q = query.get("q", "").strip()
+    status = query.get("status", "active")
+    offset, limit = offset_page(query, "图标查询参数无效")
+    if len(q) > 100 or status not in ("active", "deleted", "all"):
+        fail("图标查询参数无效")
+    where = [Icon.shared.is_(True), Icon.name.contains(q, autoescape=True)]
+    if status != "all":
+        where.append(
+            Icon.deletedAt.is_(None)
+            if status == "active"
+            else Icon.deletedAt.is_not(None)
         )
-        return {
-            "items": [summary(i) for i in items],
-            "total": s.scalar(select(func.count()).select_from(Icon).where(*where)),
-            "offset": offset,
-            "limit": limit,
-        }
+    items = s.scalars(
+        select(Icon)
+        .where(*where)
+        .order_by(Icon.name, Icon.id)
+        .offset(offset)
+        .limit(limit)
+    )
+    return {
+        "items": [summary(i) for i in items],
+        "total": s.scalar(select(func.count()).select_from(Icon).where(*where)),
+        "offset": offset,
+        "limit": limit,
+    }
+
+
+def set_removed(s, r, icon_id, body, *, removed):
+    require_admin(s, r)
     if (
         not isinstance(body, dict)
         or set(body) != {"confirmed"}
@@ -58,13 +55,11 @@ def dispatch(s, r, request, response, body):
         fail("请确认图标管理操作")
     # 锁定目标行保证并发修改串行执行；重复下架不会覆盖首次下架时间。
     icon = s.scalar(
-        select(Icon)
-        .where(Icon.id == request.path_params["id"], Icon.shared.is_(True))
-        .with_for_update()
+        select(Icon).where(Icon.id == icon_id, Icon.shared.is_(True)).with_for_update()
     )
     if not icon:
         fail("共享图标不存在", 404)
-    if request.method == "DELETE":
+    if removed:
         if icon.deletedAt is None:
             icon.deletedAt = now()
     else:

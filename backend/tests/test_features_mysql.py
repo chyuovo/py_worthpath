@@ -1,15 +1,22 @@
 # 使用真实 MySQL 和专用临时用户验证模块；不会清空共享库或修改既有用户。
-import io, json, uuid, base64, hashlib
+import base64
+import hashlib
+import io
+import uuid
 from copy import deepcopy
+
+import httpx
+import pytest
 from fastapi import HTTPException
-import httpx, pytest
+from mysql_support import ROOT_URL, make
 from PIL import Image
-from sqlalchemy import select
-from test_core_mysql import users, make, API_URL, ROOT_URL
-from app.common import today, now, business_time, fixed, dec
-from app.database import transaction
-from app.models import *
+
 from app.backup import unpack, validate
+from app.common import dec, fixed, now, today
+from app.database import transaction
+from app.models import AgentClient, MetalPrice, User
+
+pytestmark = pytest.mark.mysql
 
 
 def test_settings_calendar_schedule(users):
@@ -34,6 +41,11 @@ def test_settings_calendar_schedule(users):
     created = a.post("/schedules", json=plan)
     assert created.status_code == 201, created.text
     id = created.json()["id"]
+    saved = next(item for item in a.get("/schedules").json() if item["id"] == id)
+    assert saved["sourceName"] == "migration scheduled"
+    assert saved["sourceCurrency"] == "CNY"
+    assert saved["targetName"] is None and saved["targetCurrency"] is None
+    assert all(item["id"] != id for item in b.get("/schedules").json())
     assert b.delete("/schedules/" + id).status_code == 404
     run = a.post("/schedules/run")
     assert run.status_code == 201, run.text
@@ -330,6 +342,7 @@ def test_oauth_pkce_rotation(users):
     a, b = users
     base = ROOT_URL
     metadata = httpx.get(base + "/.well-known/oauth-authorization-server").json()
+    assert metadata["code_challenge_methods_supported"] == ["S256"]
     resource = httpx.get(base + "/.well-known/oauth-protected-resource/mcp").json()[
         "resource"
     ]
@@ -362,7 +375,7 @@ def test_oauth_pkce_rotation(users):
         follow_redirects=False,
     )
     assert authorization.status_code == 302, authorization.text
-    from urllib.parse import urlsplit, parse_qs
+    from urllib.parse import parse_qs, urlsplit
 
     auth_id = parse_qs(urlsplit(authorization.headers["location"]).query)[
         "agent_authorization"

@@ -1,10 +1,14 @@
 import {
   initialPage,
+  selectedFromHistory,
   savedDefaultPage,
   saveDefaultPage,
   persistPage,
   initialSettingsSection,
 } from './page-preferences';
+import { useAppearance, appearanceOptions } from './appearance';
+import { PositionIcon } from './PositionIcon';
+import { OptionalNote } from './LedgerFields';
 import { PullToRefresh } from './PullToRefresh';
 import { PrimaryNav } from './PrimaryNav';
 import { t as tr, useLocale, LanguagePicker } from './i18n';
@@ -21,19 +25,19 @@ import {
   LayoutDashboard,
   CalendarDays,
   Wallet,
-  Landmark,
-  HandCoins,
   History as HistoryIcon,
   Settings,
-  ArrowUpRight,
   Plus,
   LogOut,
   ArrowLeft,
-  X,
   Download,
   Upload,
   RefreshCw,
+  Search,
+  PenLine,
   TrendingUp,
+  ArrowRightLeft,
+  CircleAlert,
   ShieldCheck,
   Eye,
   EyeOff,
@@ -49,10 +53,12 @@ import {
 import {
   api,
   ApiError,
+  uncertainResult,
   currencies,
   money,
   positionAmount,
   accountInputAmount,
+  iconUrl,
   today,
   nowMinute,
   displayTime,
@@ -61,34 +67,52 @@ import {
   type Overview,
   type History,
   type Rate,
-  type Total,
   type PageResult,
+  type Transfer,
 } from './api';
 import './style.css';
+import './layout.css';
+import './auth.css';
+import './dashboard.css';
+import { Brand } from './Brand';
+import { AuthScreen } from './AuthScreen';
 import {
   accountPages,
-  overviewPages,
   settingsPages,
   navigationGroup,
+  pageForUser,
   availablePages,
   navigationDestination,
 } from './navigation';
-import { NetWorthChart } from './NetWorthChart';
+import { watchSession } from './session';
+import { Dashboard } from './Dashboard';
+import { getDashboard, getTrend } from './dashboard-data';
+import { Empty } from './Empty';
+import { PositionSummary } from './PositionSummary';
+import { categories, classification, excluded } from './positions';
+import { HistoryTable } from './HistoryTable';
+import { HistoryFilters } from './HistoryFilters';
+import { allHistory, historyParams, recentRange, matchesPosition } from './ledger-filters';
 import { allOverviewCards, overviewCardLabels } from './overview-cards';
 import { useToast } from './Toast';
 import { GroupOrderContext } from './GroupOrderContext';
 import { GroupOrderList } from './GroupOrderList';
 import { orderedGroups, mergeGroupOrder } from './group-order';
 import { Calendar } from './Calendar';
-import { SchedulePanel } from './SchedulePanel';
-import { AgentConnections } from './AgentConnections';
-import { AgentAuthorization } from './AgentReview';
-import { AgentDrafts } from './AgentDrafts';
+import { Modal } from './Modal';
+import { SchedulePanel, type Plan } from './SchedulePanel';
+import {
+  AgentConnections,
+  AgentAuthorization,
+  AgentDrafts,
+  AdminPanel,
+  FirstPassword,
+  MetalPanel,
+  IconLibrary,
+} from './DeferredPanels';
 import { savedLogin, rememberLogin } from './login-preferences';
-import { AdminPanel, FirstPassword } from './AdminPanel';
 import { PositionDeletion, deletionLabel } from './PositionDeletion';
 import { IconPicker } from './IconPicker';
-import { MetalPanel } from './MetalPanel';
 import { QuickTransfer } from './QuickTransfer';
 import {
   QuickJournal,
@@ -99,10 +123,22 @@ import {
   canQuickRepay,
   type QuickEntry,
 } from './QuickJournal';
-import { TransferForm } from './TransferForm';
-import { DebtPaymentForm, operationLabel, type DebtOperation } from './DebtPaymentForm';
-import type { Transfer } from './api';
-import { IconLibrary, iconUrl } from './IconLibrary';
+import './ledger.css';
+import { MovementForm, type MovementStart } from './MovementForm';
+import { SubmissionRecovery } from './SubmissionRecovery';
+import { MovementEditor, MovementHistory } from './MovementHistory';
+import type { DebtOperation, MovementInput, PendingSubmission } from './movement';
+
+async function createEntry(path: string, data: object) {
+  const result = await api<{ id: string }>(path, 'POST', data);
+  if (!result.id || typeof result.id !== 'string') throw new ApiError('服务响应异常', 502);
+  return { ...result, hidden: 'hidden' in data && data.hidden === true };
+}
+const newItemLabel: Record<string, string> = {
+  account: '新增账户',
+  asset: '新增独立资产',
+  debt: '新增债务',
+};
 const labels: Record<string, string> = {
   overview: '资产总览',
   account: '账户',
@@ -114,33 +150,6 @@ const labels: Record<string, string> = {
   settings: '设置与备份',
   admin: '管理员后台',
 };
-const categories: Record<string, [string, string][]> = {
-  account: [
-    ['bank', '银行账户'],
-    ['cash', '现金'],
-    ['investment', '投资账户'],
-    ['credit_card', '信用卡'],
-    ['loan', '贷款账户'],
-    ['other', '其他'],
-  ],
-  asset: [
-    ['cash', '现金'],
-    ['property', '房产'],
-    ['vehicle', '车辆'],
-    ['gold', '贵金属'],
-    ['commemorative_coin', '纪念币'],
-    ['commemorative_note', '纪念钞'],
-    ['other', '其他资产'],
-  ],
-  debt: [
-    ['mortgage', '房贷'],
-    ['car_loan', '车贷'],
-    ['personal', '个人借款'],
-    ['other', '其他债务'],
-  ],
-};
-const categoryLabel = (p: Position) =>
-  tr(categories[p.kind]?.find(([v]) => v === p.category)?.[1] || p.category);
 function Currency({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   return (
     <select value={value} onChange={(e) => onChange(e.target.value)}>
@@ -150,6 +159,15 @@ function Currency({ value, onChange }: { value: string; onChange: (v: string) =>
     </select>
   );
 }
+function SwitchState() {
+  return (
+    <span className="switch-state" aria-hidden="true">
+      <span>{tr('已显示')}</span>
+      <span>{tr('已隐藏')}</span>
+    </span>
+  );
+}
+
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
     <label className={label === tr('备注') ? 'field note-field' : 'field'}>
@@ -158,61 +176,10 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
     </label>
   );
 }
-function Modal({
-  title,
-  close,
-  children,
-}: {
-  title: string;
-  close: () => void;
-  children: ReactNode;
-}) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const element = dialog.current;
-    element?.showModal();
-    return () => element?.close();
-  }, []);
-  return (
-    <dialog
-      ref={dialog}
-      aria-modal="true"
-      aria-label={title}
-      onCancel={(event) => {
-        event.preventDefault();
-        close();
-      }}
-      className="veil native-modal"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) close();
-      }}
-    >
-      <section className="modal">
-        <header>
-          <h2 className={title.includes(tr('清空本账号数据')) ? 'danger-text' : undefined}>
-            {title}
-          </h2>
-          <button className="icon" aria-label={tr('关闭')} onClick={close}>
-            <X size={20} />
-          </button>
-        </header>
-        {children}
-      </section>
-    </dialog>
-  );
-}
-function Empty({ title, body, action }: { title: string; body: string; action?: ReactNode }) {
-  return (
-    <div className="empty">
-      <Wallet size={32} />
-      <h3>{title}</h3>
-      <p>{body}</p>
-      {action}
-    </div>
-  );
-}
 export default function App() {
-  const [desktopNavigation, setDesktopNavigation] = useState(() => matchMedia('(min-width: 701px)').matches);
+  const [desktopNavigation, setDesktopNavigation] = useState(
+    () => matchMedia('(min-width: 701px)').matches,
+  );
   useEffect(() => {
     const query = matchMedia('(min-width: 701px)');
     const update = () => setDesktopNavigation(query.matches);
@@ -220,6 +187,7 @@ export default function App() {
     return () => query.removeEventListener('change', update);
   }, []);
   const locale = useLocale();
+  const { appearance, choose } = useAppearance();
   useEffect(() => {
     const root = document.documentElement;
     const pointer = () => {
@@ -242,9 +210,10 @@ export default function App() {
   const authCheck = useRef<Promise<User> | null>(null);
   const [user, setUser] = useState<User | null>(null),
     [boot, setBoot] = useState(true),
-    [page, setPage] = useState(initialPage()),
+    [page, setPage] = useState(initialPage),
     [positions, setPositions] = useState<Position[]>([]),
     [overview, setOverview] = useState<Overview | null>(null),
+    [plans, setPlans] = useState<Plan[] | null>(null),
     [rates, setRates] = useState<Rate[]>([]),
     [selected, setSelected] = useState<string | null>(null),
     [modal, setModal] = useState<{
@@ -253,6 +222,8 @@ export default function App() {
       h?: History;
       transfer?: Transfer;
       operation?: DebtOperation;
+      resume?: MovementStart;
+      pending?: PendingSubmission;
       quick?: boolean;
       groups?: string[];
     } | null>(null),
@@ -260,10 +231,11 @@ export default function App() {
     [loading, setLoading] = useState(false),
     [error, setError] = useState(''),
     [success, setSuccess] = useState('');
+  const actionLock = useRef<symbol | null>(null);
   const [calendarRefresh, setCalendarRefresh] = useState(0);
-  const [newAssetCategory, setNewAssetCategory] = useState(categories.asset[0][0]);
+  const [newCategory, setNewCategory] = useState(categories.asset[0][0]);
   useEffect(() => {
-    setNewAssetCategory(categories.asset[0][0]);
+    setNewCategory(categories[modal?.kind || 'asset']?.[0]?.[0] ?? '');
   }, [modal?.kind]);
   const [quickTransfer, setQuickTransfer] = useState<{
     sourceId?: string;
@@ -276,6 +248,7 @@ export default function App() {
   const [assetQuickMode, setAssetQuickMode] = useState(false);
   const [assetValueMode, setAssetValueMode] = useState(false);
   const [remember, setRemember] = useState(() => savedLogin().remember);
+  const [registering, setRegistering] = useState(false);
   const [draftId, setDraftId] = useState(() =>
     new URLSearchParams(location.search).get('agent_operation'),
   );
@@ -303,8 +276,20 @@ export default function App() {
     setAssetQuickMode(false);
   }, [user?.username, user?.revealed]);
   const [showArchived, setShowArchived] = useState(false);
+  const [search, setSearch] = useState('');
+  const [readError, setReadError] = useState('');
+  const [trendError, setTrendError] = useState('');
+  const [recentError, setRecentError] = useState('');
   useEffect(() => {
     setShowArchived(false);
+    setSearch('');
+    setAccountGroup(null);
+    setAssetQuickMode(false);
+    setAssetValueMode(false);
+    if (page !== 'account') {
+      setQuickMode(false);
+      setQuickMarkMode(false);
+    }
   }, [page, user?.username]);
   const [quickMode, setQuickMode] = useState(false),
     [accountGroup, setAccountGroup] = useState<string | null>(null);
@@ -341,11 +326,7 @@ export default function App() {
   ) {
     const generation = quickGeneration.current,
       session = sessionGeneration.current;
-    const result = await api<{ id: string }>(
-      '/positions/' + position.id + '/revisions',
-      'POST',
-      data,
-    );
+    const result = await createEntry('/positions/' + position.id + '/revisions', data);
     if (track)
       rememberQuick(
         {
@@ -364,11 +345,14 @@ export default function App() {
       );
     return result;
   }
-  async function saveQuickMovement(data: unknown, label: string) {
-    const value = data as Record<string, string>,
-      generation = quickGeneration.current,
+  async function recordMovement(value: MovementInput, quick: boolean) {
+    const generation = quickGeneration.current,
       session = sessionGeneration.current;
-    const result = await api<{ id: string }>('/transfers', 'POST', data);
+    const result = await createEntry('/transfers', value);
+    if (!quick) return result;
+    const label = tr(value.operation === 'repay' ? '还款' : '转账');
+    if (generation === quickGeneration.current && session === sessionGeneration.current)
+      setQuickTransfer(null);
     const source = positions.find((p) => p.id === value.sourceId),
       target = positions.find((p) => p.id === value.targetId);
     rememberQuick(
@@ -471,7 +455,7 @@ export default function App() {
     } | null>(null);
   const [clearStep, setClearStep] = useState(0),
     [clearConfirmation, setClearConfirmation] = useState(0);
-  useToast(error, 'error');
+  useToast(user ? error : '', 'error');
   useToast(success, 'success');
   useToast(fxStatus?.state === 'error' ? fxStatus.message : '', 'error');
   const [settingsSection, setSettingsSection] = useState(
@@ -481,54 +465,94 @@ export default function App() {
         : initialSettingsSection(),
     ),
     [transfers, setTransfers] = useState<Transfer[]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [readingDetail, setReadingDetail] = useState(false);
+  const [detailError, setDetailError] = useState('');
   const [historyRows, setHistoryRows] = useState<History[]>([]),
     [historyCursor, setHistoryCursor] = useState<string | null>(null),
-    [transferCursor, setTransferCursor] = useState<string | null>(null),
-    [rangeFrom, setRangeFrom] = useState(
-      new Date(+new Date(today()) - 89 * 86400000).toISOString().slice(0, 10),
-    ),
-    [rangeTo, setRangeTo] = useState(today()),
-    [grain, setGrain] = useState('day');
-  const defaultTrendRange = useRef(true);
+    [transferCursor, setTransferCursor] = useState<string | null>(null);
+  const [trendRange, setTrendRange] = useState(() => recentRange(today(), 90));
+  const [historyFilter, setHistoryFilter] = useState(allHistory);
+  const [historyKind, setHistoryKind] = useState<'history' | 'transfers'>('history');
+  const previousPage = useRef('');
+  const profileReady = useRef(false);
   const [dataVersion, setDataVersion] = useState(0);
   const previousDataVersion = useRef(0);
-  const viewKey = [page, selected, rangeFrom, rangeTo, grain, settingsSection, businessDay].join(
-    '|',
-  );
+  const viewKey = [
+    page,
+    selected,
+    page === 'settings' ? settingsSection : '',
+    businessDay,
+    page === 'overview' ? JSON.stringify(trendRange) : '',
+    page === 'history' ? JSON.stringify([historyFilter, historyKind]) : '',
+  ].join('|');
   const viewRef = useRef(viewKey);
   viewRef.current = viewKey;
   const userRef = useRef(user);
   userRef.current = user;
   const activityAt = useRef(0);
-  function clearAccount() {
-    setQuickMode(false);
+  function clearPrivateViews() {
     quickGeneration.current++;
+    setQuickMode(false);
     setQuickEntries([]);
+    setQuickTransfer(null);
+    setReadingDetail(false);
+    setDetailError('');
+    setLinkOptions([]);
+    setPlans(null);
+    setCalendarRefresh(0);
+    setHistoryFilter(allHistory);
+    setSearch('');
+    setAccountGroup(null);
+    setPositions([]);
+    setOverview(null);
+    setHistoryRows([]);
+    setHistoryCursor(null);
+    setTransfers([]);
+    setTransferCursor(null);
+    setModal(null);
+    setPreview(null);
+    setBackup(null);
+  }
+  function hidePrivateViews() {
+    loadGeneration.current++;
+    clearPrivateViews();
+    setUser((current) => current && { ...current, revealed: false, revealUntil: null });
+  }
+  async function lockHidden() {
+    const session = sessionGeneration.current;
+    await api('/auth/lock', 'POST');
+    if (session === sessionGeneration.current) hidePrivateViews();
+  }
+  function clearAccount() {
+    actionLock.current = null;
+    setBusy(false);
+    clearPrivateViews();
+    setLoadingMore(false);
+    setShowArchived(false);
+    setUnpaidOnly(false);
+    setHideBooked(false);
     setQuickMarkMode(false);
-    setAccountGroup('');
+    setReadError('');
+    setRecentError('');
+    setTrendError('');
+    setTrendRange(recentRange(today(), 90));
+    setHistoryKind('history');
+    setSettingsSection('');
+    previousPage.current = '';
+    profileReady.current = false;
     setClearStep(0);
     setClearConfirmation(0);
     activityAt.current = 0;
     sessionGeneration.current++;
     loadGeneration.current++;
     setUser(null);
-    setPositions([]);
-    setOverview(null);
     setRates([]);
-    setTransfers([]);
-    setHistoryRows([]);
-    setHistoryCursor(null);
-    setTransferCursor(null);
     setFxStatus(null);
-    setAccountGroup(null);
-    setModal(null);
     setSelected(null);
-    setBackup(null);
-    setPreview(null);
     setPage('overview');
     setLoading(false);
     setSuccess('');
-    setQuickTransfer(null);
   }
   const report = (e: unknown) => {
     setError(e instanceof Error ? e.message : tr('操作失败'));
@@ -536,7 +560,7 @@ export default function App() {
       clearAccount();
     }
   };
-  async function load(refreshUser = false, rangeOnly = false, runDue = true) {
+  async function load(refreshUser = false, rangeOnly = false, runDue = true, resync = true) {
     const session = sessionGeneration.current,
       request = ++loadGeneration.current,
       view = viewRef.current;
@@ -545,114 +569,166 @@ export default function App() {
       request === loadGeneration.current &&
       view === viewRef.current;
     setLoading(true);
+    setLoadingMore(false);
+    setReadError('');
+    setDetailError('');
+    setReadingDetail(false);
+    const reloadVisibility = () => {
+      if (resync) void load(true, false, false, false);
+      else setReadError('显示范围已变化，请重新加载');
+    };
     try {
-      const s = refreshUser ? await api<User>('/auth/me') : userRef.current;
+      const settings =
+        page === 'settings'
+          ? await api<User & { rates: Rate[]; fxStatus: typeof fxStatus }>(
+              '/settings' + (settingsSection === 'rates' ? '?rates=true' : ''),
+            )
+          : null;
+      const s = settings ?? (refreshUser ? await api<User>('/auth/me') : userRef.current);
       if (!active() || !s) return;
+      if (s.id && userRef.current?.id && s.id !== userRef.current.id) {
+        clearAccount();
+        setError(tr('登录账号已更改，请重新登录'));
+        return;
+      }
       if (s.mustChangePassword) {
         setUser(s);
         return;
       }
       const visibilityChanged = !!s.revealed !== !!userRef.current?.revealed;
       if (visibilityChanged) rangeOnly = false;
-      if (refreshUser) {
+      if (refreshUser || settings) {
         setUser(s);
-        setPage((current) =>
-          s.hiddenMenus.includes(current) || (current === 'admin' && s.role !== 'admin')
-            ? 'settings'
-            : current,
-        );
-        if (!s.revealed) {
-          setPositions((rows) => rows.filter((p) => !p.hidden));
-          setHistoryRows([]);
-          setTransfers([]);
-          if (visibilityChanged) setOverview(null);
+        if (visibilityChanged) clearPrivateViews();
+        const allowed = pageForUser(page, s.hiddenMenus, s.role);
+        if (allowed !== page) {
+          setSelected(null);
+          setPage(allowed);
+          return;
+        }
+        if (s.role === 'readonly') {
+          setQuickMode(false);
+          setAssetQuickMode(false);
+          setAssetValueMode(false);
+          setModal((current) => (current?.kind === 'reveal' ? current : null));
         }
       }
       if (page === 'overview' && rangeOnly) {
-        const t = await api<PageResult<Total>>(
-          '/trend?' + new URLSearchParams({ from: rangeFrom, to: rangeTo, grain }),
-        );
+        setTrendError('');
+        const trend = await getTrend(trendRange);
         if (!active()) return;
-        if (t.revealed !== !!s.revealed) {
-          void load(true);
-          return;
-        }
-        setOverview((o) => (o ? { ...o, trend: t.items } : o));
+        if (
+          trend.revealed !== !!s.revealed ||
+          trend.baseCurrency !== s.baseCurrency ||
+          trend.baseCurrency !== overview?.baseCurrency
+        )
+          return reloadVisibility();
+        setOverview((current) => current && { ...current, trend: trend.items });
       } else if (page === 'overview') {
-        const [o, t, recent] = await Promise.all([
-          api<Omit<Overview, 'trend' | 'recent'>>('/overview'),
-          api<PageResult<Total>>(
-            '/trend?' + new URLSearchParams({ from: rangeFrom, to: rangeTo, grain }),
-          ),
-          api<PageResult<History>>('/history?limit=20'),
+        const result = await getDashboard(s, trendRange);
+        if (!active()) return;
+        if (!result) return reloadVisibility();
+        setTrendError(result.trendError);
+        setRecentError(result.recentError);
+        setOverview(result.data);
+      } else if (page === 'schedules') {
+        const [accounts, schedules] = await Promise.all([
+          api<Position[]>('/positions?kind=account'),
+          api<Plan[]>('/schedules'),
         ]);
         if (!active()) return;
-        if ([o.revealed, t.revealed, recent.revealed].some((v) => v !== !!s.revealed)) {
-          void load(true);
-          return;
-        }
-        if (defaultTrendRange.current && t.items.length) {
-          defaultTrendRange.current = false;
-          setRangeFrom(t.items[0].date);
-        }
-        setOverview({ ...o, trend: t.items, recent: recent.items });
-      } else if (page === 'schedules') {
-        const rows = await api<Position[]>('/positions?kind=account');
-        if (active()) setPositions(rows);
+        setPositions(accounts);
+        setPlans(schedules);
       } else if (['account', 'asset', 'debt'].includes(page)) {
         if (page === 'account' && !rangeOnly && runDue && s.role !== 'readonly') {
-          const result = await api<{
-            executed: number;
-            errors: { message: string }[];
-            hasMore: boolean;
-          }>('/schedules/run', 'POST', {});
-          if (!active()) return;
-          if (result.errors.length) setError(result.errors[0].message);
-          if (result.executed) setSuccess(tr('到期计划已记账') + ` (${result.executed})`);
+          try {
+            const result = await api<{
+              executed: number;
+              errors: { message: string }[];
+              hasMore: boolean;
+            }>('/schedules/run', 'POST', {});
+            if (!active()) return;
+            if (result.errors.length) setError(result.errors[0].message);
+            if (result.executed) setSuccess(tr('到期计划已记账') + ` (${result.executed})`);
+          } catch (error) {
+            if (!active()) return;
+            if (error instanceof ApiError && error.status === 401) throw error;
+            setError(tr('到期计划未能确认，请在定时计划中核对。'));
+          }
         }
-        const [p, h] = await Promise.all([
-          api<Position[]>('/positions?kind=' + page),
-          selected
-            ? api<PageResult<History>>('/positions/' + selected + '/history?limit=50')
-            : Promise.resolve(null),
-        ]);
+        const rows = await api<Position[]>('/positions?kind=' + page);
         if (!active()) return;
-        setPositions(s.revealed ? p : p.filter((p) => !p.hidden));
-        setHistoryRows(h?.items || []);
-        setHistoryCursor(h?.nextCursor || null);
+        const visible = s.revealed ? rows : rows.filter((row) => !row.hidden);
+        setPositions(visible);
+        if (selected) {
+          if (visible.some((item) => item.id === selected))
+            void readDetailHistory(selected, !!s.revealed, resync);
+          else setSelected(null);
+        }
       } else if (page === 'history') {
-        const [h, t] = await Promise.all([
-          api<PageResult<History>>(
-            '/history?' + new URLSearchParams({ from: rangeFrom, to: rangeTo, limit: '50' }),
-          ),
-          api<PageResult<Transfer>>(
-            '/transfers?' + new URLSearchParams({ from: rangeFrom, to: rangeTo, limit: '50' }),
-          ),
-        ]);
-        if (!active()) return;
-        if ([h.revealed, t.revealed].some((v) => v !== !!s.revealed)) {
-          void load(true);
-          return;
-        }
-        setHistoryRows(h.items);
-        setHistoryCursor(h.nextCursor);
-        setTransfers(t.items);
-        setTransferCursor(t.nextCursor);
-      } else if (page === 'calendar') {
-        setCalendarRefresh((value) => value + 1);
-      } else if (page === 'settings') {
-        const settings = await api<User & { rates: Rate[]; fxStatus: typeof fxStatus }>(
-          '/settings' + (settingsSection === 'rates' ? '?rates=true' : ''),
+        const result = await api<PageResult<History | Transfer>>(
+          '/' + historyKind + '?' + historyParams(historyFilter),
         );
         if (!active()) return;
-        setUser(settings);
+        if (result.revealed !== !!s.revealed) return reloadVisibility();
+        if (historyKind === 'history') {
+          setHistoryRows(result.items as History[]);
+          setHistoryCursor(result.nextCursor);
+        } else {
+          setTransfers(result.items as Transfer[]);
+          setTransferCursor(result.nextCursor);
+        }
+      } else if (page === 'calendar') {
+        setCalendarRefresh((value) => value + 1);
+      } else if (settings) {
         setRates(settings.rates);
         setFxStatus(settings.fxStatus);
       }
     } catch (e) {
-      if (active()) report(e);
+      if (!active()) return;
+      if (e instanceof ApiError && e.status === 401) report(e);
+      else if (selected && e instanceof ApiError && e.status === 404) {
+        setSelected(null);
+        report(e);
+      } else {
+        const message = e instanceof Error ? e.message : '操作失败';
+        if (page === 'overview' && rangeOnly) setTrendError(message);
+        else setReadError(message);
+      }
     } finally {
       if (active()) setLoading(false);
+    }
+  }
+  // The balance and actions remain available even if its history is slow or offline.
+  async function readDetailHistory(id: string, revealed: boolean, resync = true) {
+    const request = loadGeneration.current;
+    const view = viewRef.current;
+    const active = () => request === loadGeneration.current && view === viewRef.current;
+    setReadingDetail(true);
+    setDetailError('');
+    setHistoryRows([]);
+    setHistoryCursor(null);
+    try {
+      const data = await api<PageResult<History>>(
+        '/positions/' + encodeURIComponent(id) + '/history?limit=50',
+      );
+      if (!active()) return;
+      if (data.revealed !== revealed) {
+        if (resync) void load(true, false, false, false);
+        else setDetailError('显示范围已变化，请重新加载');
+        return;
+      }
+      setHistoryRows(data.items);
+      setHistoryCursor(data.nextCursor);
+    } catch (e) {
+      if (!active()) return;
+      if (e instanceof ApiError && e.status === 401) report(e);
+      else if (e instanceof ApiError && e.status === 404) {
+        setSelected(null);
+        report(e);
+      } else setDetailError(e instanceof Error ? e.message : '操作失败');
+    } finally {
+      if (active()) setReadingDetail(false);
     }
   }
   async function more(kind: 'history' | 'transfers') {
@@ -660,17 +736,13 @@ export default function App() {
       view = viewRef.current,
       request = loadGeneration.current;
     const cursor = kind === 'history' ? historyCursor : transferCursor;
-    if (!cursor || loading) return;
-    setLoading(true);
+    if (!cursor || loading || loadingMore) return;
+    setLoadingMore(true);
     try {
       const accountId = ['account', 'asset', 'debt'].includes(page) ? selected : null;
       const endpoint =
         kind === 'history' && accountId ? '/positions/' + accountId + '/history' : '/' + kind;
-      const query = new URLSearchParams({
-        cursor,
-        limit: '50',
-        ...(!accountId ? { from: rangeFrom, to: rangeTo } : {}),
-      });
+      const query = historyParams(accountId ? allHistory : historyFilter, cursor);
       const result = await api<PageResult<History | Transfer>>(endpoint + '?' + query);
       if (
         session !== sessionGeneration.current ||
@@ -692,34 +764,14 @@ export default function App() {
     } catch (e) {
       if (session === sessionGeneration.current && view === viewRef.current) report(e);
     } finally {
-      if (session === sessionGeneration.current && view === viewRef.current) setLoading(false);
+      if (
+        session === sessionGeneration.current &&
+        view === viewRef.current &&
+        request === loadGeneration.current
+      )
+        setLoadingMore(false);
     }
   }
-  const [movementPositions, setMovementPositions] = useState<Position[]>([]);
-  const [movementLoading, setMovementLoading] = useState(true);
-  useEffect(() => {
-    if (!modal || !['transfer', 'debt-payment'].includes(modal.kind)) {
-      setMovementPositions([]);
-      setMovementLoading(true);
-      return;
-    }
-    let cancelled = false;
-    const session = sessionGeneration.current;
-    setMovementLoading(true);
-    void api<Position[]>('/positions')
-      .then((rows) => {
-        if (!cancelled && session === sessionGeneration.current) {
-          setMovementPositions(rows);
-          setMovementLoading(false);
-        }
-      })
-      .catch((error) => {
-        if (!cancelled && session === sessionGeneration.current) report(error);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [modal]);
   const [linkOptions, setLinkOptions] = useState<Position[]>([]);
   useEffect(() => {
     if (modal?.kind !== 'links') {
@@ -744,25 +796,38 @@ export default function App() {
   useEffect(() => {
     const desktop = matchMedia('(min-width: 701px)');
     const restoreDesktopSection = () => {
-      if (desktop.matches && page === 'settings' && !settingsSection) setSettingsSection('general');
+      if (page !== 'settings') return;
+      if (user?.role === 'readonly' && ['display', 'privacy', 'clear'].includes(settingsSection))
+        setSettingsSection(desktop.matches ? 'general' : '');
+      else if (desktop.matches && !settingsSection) setSettingsSection('general');
     };
     restoreDesktopSection();
     desktop.addEventListener('change', restoreDesktopSection);
     return () => desktop.removeEventListener('change', restoreDesktopSection);
-  }, [page, settingsSection]);
+  }, [page, settingsSection, user?.role]);
   useEffect(() => {
     const restore = () => {
-      setPage(initialPage());
-      setSettingsSection(initialSettingsSection());
-      setSelected(null);
+      const current = userRef.current;
+      if (!current || current.mustChangePassword) return;
+      const next = pageForUser(initialPage(), current.hiddenMenus, current.role);
+      setPage(next);
+      setSettingsSection(next === 'settings' ? initialSettingsSection() : '');
+      setSelected(selectedFromHistory(next));
+      setModal(null);
     };
+    window.addEventListener('popstate', restore);
     window.addEventListener('hashchange', restore);
-    return () => window.removeEventListener('hashchange', restore);
+    return () => {
+      window.removeEventListener('popstate', restore);
+      window.removeEventListener('hashchange', restore);
+    };
   }, []);
   useEffect(() => {
-    if (user && !user.mustChangePassword && page !== 'agent-review')
-      persistPage(page, settingsSection);
-  }, [page, settingsSection, !!user, user?.mustChangePassword]);
+    if (!user || user.mustChangePassword || page === 'agent-review') return;
+    if (desktopNavigation && page === 'settings' && !settingsSection) return;
+    persistPage(page, settingsSection, !!previousPage.current, selected);
+    previousPage.current = page;
+  }, [page, selected, settingsSection, !!user, user?.mustChangePassword, desktopNavigation]);
   const previousView = useRef('');
   const previousBusinessDay = useRef(businessDay);
   useEffect(() => {
@@ -779,11 +844,15 @@ export default function App() {
       !!overview;
     previousView.current = viewKey;
     if (!rangeOnly) setOverview(null);
+    if (page !== 'calendar') setCalendarRefresh(0);
+    if (page !== 'schedules') setPlans(null);
     setHistoryRows([]);
     setHistoryCursor(null);
     setTransfers([]);
     setTransferCursor(null);
-    void load(true, rangeOnly, !mutated && !dayChanged);
+    const needsProfile = !profileReady.current;
+    profileReady.current = false;
+    void load(needsProfile, rangeOnly, !mutated && !dayChanged && !selected);
     return () => {
       loadGeneration.current++;
     };
@@ -794,12 +863,9 @@ export default function App() {
     void authCheck.current
       .then((u) => {
         if (session !== sessionGeneration.current) return;
+        profileReady.current = true;
         setUser(u);
-        setPage((current) =>
-          u.hiddenMenus.includes(current) || (current === 'admin' && u.role !== 'admin')
-            ? 'settings'
-            : current,
-        );
+        setPage((current) => pageForUser(current, u.hiddenMenus, u.role));
         if (u.lastActivity) activityAt.current = +new Date(u.lastActivity);
       })
       .catch((e) => {
@@ -814,54 +880,51 @@ export default function App() {
   useEffect(() => {
     if (!user) return;
     const session = sessionGeneration.current;
-    let lastSent = 0,
-      pending = false,
-      revealExpired = false;
-    const activity = () => {
-      if (!document.hidden) {
-        activityAt.current = Date.now();
-        if (Date.now() - lastSent > 15000 && !pending) {
-          pending = true;
-          lastSent = Date.now();
-          void api('/auth/activity', 'POST')
-            .catch((e) => {
-              if (session === sessionGeneration.current) report(e);
-            })
-            .finally(() => {
-              pending = false;
-            });
+    return watchSession(
+      user,
+      activityAt,
+      (reason) => {
+        if (session !== sessionGeneration.current) return;
+        if (reason !== 'reveal') {
+          clearAccount();
+          setError(
+            tr(reason === 'idle' ? '长时间无操作，已自动退出登录' : '登录已过期，请重新登录'),
+          );
+          if (reason === 'idle') void api('/auth/logout', 'POST').catch(() => {});
+          return;
         }
-      }
-    };
-    const check = window.setInterval(() => {
-      if (
-        user.idleMinutes &&
-        activityAt.current &&
-        Date.now() - activityAt.current >= user.idleMinutes * 60000
-      ) {
-        clearAccount();
-        setError(tr('长时间无操作，已自动退出登录'));
-        void api('/auth/logout', 'POST').catch(() => {});
-      } else if (!revealExpired && user.revealUntil && Date.now() >= +new Date(user.revealUntil)) {
-        revealExpired = true;
-        setPositions([]);
-        setOverview(null);
-        setSelected(null);
-        setModal(null);
-        setHistoryRows([]);
-        setTransfers([]);
-        void load(true);
-      }
-    }, 1000);
-    const events = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart'];
-    events.forEach((e) => window.addEventListener(e, activity, { passive: true }));
-    return () => {
-      window.clearInterval(check);
-      events.forEach((e) => window.removeEventListener(e, activity));
-    };
-  }, [user?.idleMinutes, user?.revealUntil, !!user]);
-  async function act(work: () => Promise<unknown>, message: string) {
+        // Expiration can happen on a different page from the one that unlocked
+        // the session. Invalidate old responses and let the current view reload.
+        sessionGeneration.current++;
+        hidePrivateViews();
+        actionLock.current = null;
+        setBusy(false);
+        setDataVersion((version) => version + 1);
+        setSuccess(tr('隐藏项目已锁定'));
+      },
+      async () => {
+        try {
+          await api('/auth/activity', 'POST');
+        } catch (e) {
+          if (session === sessionGeneration.current) report(e);
+        }
+      },
+    );
+  }, [!!user, user?.idleMinutes, user?.sessionExpiresAt, user?.revealed, user?.revealUntil]);
+  function submitMovement(input: MovementInput, quick = false) {
+    const message =
+      input.operation === 'transfer'
+        ? '转账已保存，双方余额已更新'
+        : input.operation === 'repay'
+          ? '还款已保存，双方余额已更新'
+          : '账户与债务已同步更新';
+    void act(() => recordMovement(input, quick), tr(message), { kind: 'movement', input, quick });
+  }
+  async function act(work: () => Promise<unknown>, message: string, recovery?: PendingSubmission) {
+    if (busy || actionLock.current) return;
     const session = sessionGeneration.current;
+    const lock = Symbol();
+    actionLock.current = lock;
     setBusy(true);
     setError('');
     setSuccess('');
@@ -886,44 +949,78 @@ export default function App() {
         'id' in result &&
         typeof result.id === 'string'
       ) {
-        setPage(createdKind);
-        setSelected(result.id);
+        if (modal?.resume) setModal(modal.resume);
+        else if (page !== 'schedules') {
+          resetFilters();
+          setPage(createdKind);
+          setSelected('hidden' in result && result.hidden && !user?.revealed ? null : result.id);
+        }
       }
       setDataVersion((value) => value + 1);
     } catch (e) {
-      if (session === sessionGeneration.current) report(e);
+      if (session !== sessionGeneration.current) return;
+      if (recovery && uncertainResult(e)) {
+        setQuickTransfer(null);
+        setModal({ kind: 'unconfirmed', pending: recovery });
+      } else report(e);
     } finally {
-      setBusy(false);
+      if (actionLock.current === lock) {
+        actionLock.current = null;
+        setBusy(false);
+      }
     }
   }
   async function auth(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
+    if (registering && f.get('password') !== f.get('confirmation')) {
+      setError(tr('两次输入的新密码不一致'));
+      return;
+    }
+    const password = String(f.get('password'));
+    if (
+      registering &&
+      (Array.from(password).length < 10 || new TextEncoder().encode(password).length > 72)
+    ) {
+      setError(tr('密码至少 10 个字符，最多 72 字节。'));
+      return;
+    }
     const session = ++sessionGeneration.current;
     setBusy(true);
     setError('');
     try {
-      const u = await api<User>('/auth/login', 'POST', {
-        username: f.get('username'),
+      const signedIn = await api<User>(registering ? '/auth/register' : '/auth/login', 'POST', {
+        username: String(f.get('username')).trim(),
         password: f.get('password'),
       });
       if (session !== sessionGeneration.current) return;
-      void rememberLogin(String(f.get('username')), String(f.get('password')), remember);
+      const u = signedIn.mustChangePassword ? signedIn : await api<User>('/auth/me');
+      if (session !== sessionGeneration.current) return;
+      profileReady.current = !u.mustChangePassword;
+      setRegistering(false);
+      void rememberLogin(u.username, String(f.get('password')), remember);
       const agentReturn = new URLSearchParams(location.search).has('agent_authorization');
-      setPage(agentReturn ? 'agent-review' : savedDefaultPage());
+      setPage(
+        agentReturn
+          ? 'agent-review'
+          : pageForUser(registering ? 'overview' : savedDefaultPage(), u.hiddenMenus, u.role),
+      );
       if (agentReturn) setSettingsSection('agent');
       setSelected(null);
       setModal(null);
       activityAt.current = Date.now();
       setUser(u);
     } catch (e) {
-      report(e);
+      if (registering && uncertainResult(e)) {
+        setRegistering(false);
+        setError(tr('注册结果暂未确认，请先用刚设置的密码登录。'));
+      } else report(e);
     } finally {
       setBusy(false);
     }
   }
   async function logout() {
-    sessionGeneration.current++;
+    if (busy) return;
     setBusy(true);
     try {
       await api('/auth/logout', 'POST');
@@ -937,105 +1034,36 @@ export default function App() {
     }
   }
   const p = positions.find((p) => p.id === selected && p.kind === page),
-    newAction = (
+    canWrite = user?.role !== 'readonly',
+    newAction = canWrite && (
       <button
         className="primary"
         onClick={() => setModal({ kind: page === 'overview' ? 'account' : page })}
       >
         <Plus size={17} />
-        {tr('新增')}
-        {page === 'overview' ? tr('账户') : tr(labels[page])}
+        {tr(newItemLabel[page] || '新增账户')}
       </button>
     );
-  if (boot) return null;
+  if (boot)
+    return (
+      <div className="splash" role="status">
+        {tr('正在加载…')}
+      </div>
+    );
   if (!user)
     return (
-      <div className="auth-layout">
-        <div className="auth-language">
-          <LanguagePicker />
-        </div>
-        <section className="auth-story">
-          <div className="brand">
-            <span>W</span> WorthPath
-          </div>
-          <div>
-            <p className="eyebrow">YOUR WEALTH, IN PERSPECTIVE</p>
-            <h1>
-              {tr('让每一步积累，')}
-              <br />
-              {tr('都有清晰的方向。')}
-            </h1>
-            <p>
-              {tr('在一个空间里，连接你的账户、资产与债务。')}
-              <br />
-              {tr('看见当下，也看见净资产的每一次变化。')}
-            </p>
-            <div className="story-line">
-              <TrendingUp size={32} />
-              <span>
-                {tr('关注长期积累')}
-                <br />
-                <small>{tr('从第一份真实资产开始')}</small>
-              </span>
-            </div>
-          </div>
-          <small>{tr('个人资产管理 · 多币种 · 历史追踪')}</small>
-        </section>
-        <section className="auth-form">
-          <div>
-            <p className="eyebrow">{tr('开始你的资产之路')}</p>
-            <h2>{tr('欢迎回来')}</h2>
-            <p className="muted">{tr('登录以查看你的资产与负债')}</p>
-
-            <form onSubmit={auth} autoComplete="on">
-              <Field label={tr('账号')}>
-                <input
-                  name="username"
-                  defaultValue={savedLogin().username}
-                  autoComplete="username"
-                  required
-                  minLength={3}
-                  maxLength={64}
-                  placeholder={tr('输入账号（至少 3 个字符）')}
-                />
-              </Field>
-              <Field label={tr('密码')}>
-                <input
-                  name="password"
-                  type="password"
-                  autoComplete="current-password"
-                  required
-                  minLength={1}
-                  maxLength={72}
-                  placeholder={tr('输入密码')}
-                />
-              </Field>
-              {
-                <>
-                  <label className="check-line">
-                    <input
-                      type="checkbox"
-                      checked={remember}
-                      onChange={(e) => setRemember(e.target.checked)}
-                    />
-                    {tr('记住账号密码')}
-                  </label>
-                  <p className="muted">{tr('密码由浏览器密码管理器保存，下次登录可自动填充。')}</p>
-                </>
-              }
-              <button className="primary full" disabled={busy}>
-                {busy ? tr('正在处理…') : tr('登录')}
-                <ArrowUpRight size={18} />
-              </button>
-            </form>
-            <p className="muted">{tr('账号由管理员创建，请联系管理员获取账号。')}</p>
-            <p className="privacy">
-              <ShieldCheck size={16} />
-              {tr('个人数据按登录身份隔离')}
-            </p>
-          </div>
-        </section>
-      </div>
+      <AuthScreen
+        registering={registering}
+        remember={remember}
+        setRemember={setRemember}
+        busy={busy}
+        error={error}
+        submit={auth}
+        toggleMode={() => {
+          setRegistering(!registering);
+          setError('');
+        }}
+      />
     );
   if (user.mustChangePassword)
     return <FirstPassword changed={setUser} logout={() => void logout()} report={report} />;
@@ -1103,10 +1131,12 @@ export default function App() {
     return (
       <main className="agent-review-page">
         <header className="agent-review-header">
-          <a href="/">WorthPath</a>
+          <a href="/">
+            <Brand />
+          </a>
           <span>{user.username}</span>
           <button className="text" disabled={busy} onClick={() => void logout()}>
-            退出登录
+            {tr('退出登录')}
           </button>
         </header>
         <AgentAuthorization id={agentParams.get('agent_authorization')} />
@@ -1115,8 +1145,9 @@ export default function App() {
   }
   const nav = [
     ['overview', LayoutDashboard, '总览'],
+    ['account', Wallet, '账户'],
+    ['history', HistoryIcon, '记录'],
     ['calendar', CalendarDays, '日历'],
-    ['account', Wallet, '账号'],
     ['settings', Settings, '设置'],
     ...(desktopNavigation ? [['admin', ShieldCheck, '管理员后台'] as const] : []),
   ] as const;
@@ -1131,7 +1162,7 @@ export default function App() {
     { key: 'rates', label: '每日汇率', Icon: TrendingUp },
     { key: 'backup', label: '备份与恢复', Icon: Download },
     { key: 'clear', label: '清空本账号数据', Icon: Trash2 },
-  ];
+  ].filter((item) => canWrite || !['display', 'privacy', 'clear'].includes(item.key));
   const hiddenAssetsButton = (
     <button
       className="secondary hidden-assets-action"
@@ -1139,7 +1170,7 @@ export default function App() {
       disabled={busy}
       onClick={() =>
         user.revealed
-          ? void act(() => api('/auth/lock', 'POST'), tr('隐藏资产已锁定'))
+          ? void act(lockHidden, tr('隐藏资产已锁定'))
           : user.requireHiddenPassword === false
             ? void act(() => api('/auth/reveal', 'POST', {}), tr('隐藏资产已显示'))
             : setModal({ kind: 'reveal' })
@@ -1160,23 +1191,66 @@ export default function App() {
       </span>
     </button>
   );
-  const activeGroup = page === 'admin' && !desktopNavigation ? 'settings' : navigationGroup(page);
-  const visibleNav = nav.filter(([key]) => navigationDestination(key, hiddenMenus, user.role));
+  const activeGroup =
+    page === 'admin' && !desktopNavigation
+      ? 'settings'
+      : page === 'history'
+        ? 'history'
+        : navigationGroup(page);
+  const visibleNav = nav.filter(([key]) =>
+    key === 'overview'
+      ? !hiddenMenus.includes('overview')
+      : !!navigationDestination(key, hiddenMenus, user.role),
+  );
   const sectionPages =
     activeGroup === 'account'
       ? accountPages
-      : activeGroup === 'overview' && page !== 'overview'
-        ? overviewPages
-        : activeGroup === 'settings'
-          ? desktopNavigation
-            ? settingsPages
-            : [...settingsPages, 'admin']
-          : [];
-  function navigateTo(next: string) {
-    if (next === 'settings') setSettingsSection('');
-    setPage(next);
-    setSelected(null);
-    setPositions([]);
+      : activeGroup === 'settings'
+        ? desktopNavigation
+          ? settingsPages
+          : [...settingsPages, 'admin']
+        : [];
+  function navigateTo(next: string, id?: string) {
+    const allowed = pageForUser(next, hiddenMenus, user?.role);
+    if (allowed === 'settings') setSettingsSection(desktopNavigation ? 'general' : '');
+    if (allowed === page && !id && !selected) {
+      window.scrollTo({ top: 0 });
+      return;
+    }
+    setModal(null);
+    setPage(allowed);
+    setSelected(allowed === next && id ? id : null);
+    if (allowed !== page) setPositions([]);
+  }
+  function checkSubmission(pending: PendingSubmission) {
+    setModal(null);
+    setDataVersion((n) => n + 1);
+    if (pending.kind === 'create') {
+      resetFilters();
+      navigateTo(pending.page);
+      return;
+    }
+    if (hiddenMenus.includes('history')) return;
+    const movement = pending.kind === 'movement';
+    const day = movement ? pending.input.date.slice(0, 10) : pending.day;
+    setHistoryFilter({
+      positionId: movement ? pending.input.sourceId : pending.positionId,
+      from: day,
+      to: day,
+    });
+    setHistoryKind(movement ? 'transfers' : 'history');
+    navigateTo('history');
+  }
+  function resetFilters() {
+    setSearch('');
+    setAccountGroup(null);
+    setUnpaidOnly(false);
+    setHideBooked(false);
+  }
+  function startQuickEntry() {
+    navigateTo('account');
+    resetFilters();
+    if (!quickMode) toggleQuickMode();
   }
   const groups = orderedGroups(
     positions.filter((p) => p.kind === 'account').map((p) => p.groupName || ''),
@@ -1186,6 +1260,7 @@ export default function App() {
   const visiblePositions = positions.filter(
     (p) =>
       p.kind === page &&
+      matchesPosition(p, search) &&
       (showArchived || !p.archived) &&
       (page !== 'account' || accountGroup === null || (p.groupName || '') === accountGroup) &&
       (page !== 'account' ||
@@ -1198,16 +1273,16 @@ export default function App() {
     <div className={user.showNotes === false ? 'app notes-hidden' : 'app'}>
       {
         <aside className="sidebar">
-          <div className="brand">
-            <span>W</span> WorthPath
-          </div>
+          <Brand />
           <p className="nav-caption">{tr('我的资产空间')}</p>
           <PrimaryNav
             active={activeGroup}
             label={tr('主导航')}
             items={visibleNav.map(([key, Icon, label]) => ({
               key,
-              label: tr(label),
+              label: tr(
+                desktopNavigation ? (key === 'account' ? '账户与资产' : labels[key]) : label,
+              ),
               icon: <Icon size={19} />,
               select: () => navigateTo(navigationDestination(key, hiddenMenus, user.role)!),
             }))}
@@ -1234,16 +1309,19 @@ export default function App() {
       }
       <main>
         <header className="topbar">
-          <span>
-            {tr('个人财务 /')}
-            {tr(labels[page])}
+          <span className="topbar-context">
+            <span className="mobile-brand">
+              <Brand />
+            </span>
+            <span className="topbar-date">
+              <CalendarDays size={15} /> {businessDay}
+            </span>
           </span>
           <div>
             <span className="currency-pill">
-              {tr('本位币')}
-              {user.baseCurrency}
+              {tr('本位币')} {user.baseCurrency}
             </span>
-            <div className="mobile-hidden-assets">{hiddenAssetsButton}</div>
+            {hiddenAssetsButton}
             <button
               className="icon mobile-logout"
               aria-label={tr('退出登录')}
@@ -1256,9 +1334,9 @@ export default function App() {
               className="icon"
               aria-label={tr('刷新数据')}
               disabled={loading}
-              onClick={() => void load()}
+              onClick={() => void load(true)}
             >
-              <RefreshCw size={17} />
+              <RefreshCw className={loading ? 'refresh-spinning' : ''} size={17} />
             </button>
           </div>
         </header>
@@ -1267,7 +1345,7 @@ export default function App() {
             page === 'account' && quickMode && !selected ? 'content quick-content' : 'content'
           }
         >
-          {sectionPages.length > 0 && (
+          {availablePages(sectionPages, hiddenMenus, user.role).length > 1 && (
             <nav className="section-nav" aria-label={tr('页面分类')}>
               {availablePages(sectionPages, hiddenMenus, user.role).map((key) => (
                 <button
@@ -1281,395 +1359,138 @@ export default function App() {
               ))}
             </nav>
           )}
-          <div className="privacy-toolbar">
-            <span>
-              {user.revealed
-                ? tr('当前包含隐藏资产 · 5 分钟后自动锁定')
-                : tr('当前不包含隐藏账户、资产和债务，净资产按此范围计算')}
-            </span>
-            <div className="desktop-hidden-assets">{hiddenAssetsButton}</div>
-          </div>
+          {user.revealed && (
+            <div role="status" className="reveal-banner">
+              <ShieldCheck size={16} />
+              {tr('当前包含隐藏资产 · 5 分钟后自动锁定')}
+            </div>
+          )}
+          {selected && (
+            <button className="text back" onClick={() => setSelected(null)}>
+              <ArrowLeft size={16} /> {tr('返回列表')}
+            </button>
+          )}
           <div className="page-heading">
             <div>
-              <p className="eyebrow">WORTHPATH / {today()}</p>
               <h1>
                 {p?.iconId && (
                   <img className="detail-icon" src={iconUrl(p.iconId)} alt={tr('账户图标')} />
                 )}
                 {p ? p.name : tr(labels[page])}
               </h1>
-              <p className={page === 'calendar' ? 'calendar-page-description' : 'muted'}>
-                {page === 'overview'
-                  ? tr('你的财富全貌，从这里开始。')
-                  : page === 'settings'
-                    ? tr('让数据始终可控，让换算清晰可靠。')
-                    : tr('保留原币金额，追踪长期变化。')}
-              </p>
+              {page === 'overview' && !user.revealed && (
+                <p className="muted">{tr('隐藏项目未纳入')}</p>
+              )}
             </div>
             <div className="actions">
-              {user.role !== 'readonly' && page === 'account' && !p && !quickMode && (
+              {canWrite &&
+                page === 'overview' &&
+                !hiddenMenus.includes('account') &&
+                overview?.items.some((item) => item.kind === 'account') && (
+                  <>
+                    <button className="secondary" onClick={() => setModal({ kind: 'transfer' })}>
+                      <ArrowRightLeft size={16} />
+                      {tr('转账')}
+                    </button>
+                    <button className="primary" onClick={startQuickEntry}>
+                      <PenLine size={16} />
+                      {tr('记余额')}
+                    </button>
+                  </>
+                )}
+              {canWrite && page === 'account' && !selected && !quickMode && (
                 <button className="secondary" onClick={() => setModal({ kind: 'transfer' })}>
+                  <ArrowRightLeft size={16} />
                   {tr('转账')}
                 </button>
               )}
-              {user.role !== 'readonly' &&
-                ['overview', 'account', 'asset', 'debt'].includes(page) &&
-                !p &&
+              {(['account', 'asset', 'debt'].includes(page) ||
+                (page === 'overview' &&
+                  !!overview?.items.length &&
+                  !hiddenMenus.includes('account') &&
+                  !overview.items.some((item) => item.kind === 'account'))) &&
+                !selected &&
                 !(page === 'account' && quickMode) &&
                 newAction}
             </div>
           </div>
-
           {user.role === 'readonly' && (
             <p className="muted" role="status">
               {tr('当前为只读账号，无法修改业务数据。')}
             </p>
           )}
           {page === 'overview' && <PullToRefresh refreshing={loading} refresh={() => load()} />}
+          {readError && (
+            <section className="panel reload-note" role="alert">
+              <CircleAlert size={18} />
+              <span>{tr(readError)}</span>
+              <button className="secondary" onClick={() => void load(true, false, false)}>
+                {tr('重新加载')}
+              </button>
+            </section>
+          )}
+          {loading &&
+            !overview &&
+            (!positions.length || page === 'history' || (page === 'schedules' && !plans)) &&
+            !['calendar', 'settings', 'admin'].includes(page) && (
+              <div className="loading-surface" role="status">
+                {tr('正在加载…')}
+              </div>
+            )}
           {page === 'overview' && overview && (
-            <>
-              {!allOverviewCards.some((key) =>
-                (user.overviewCards ?? allOverviewCards).includes(key),
-              ) && (
-                <section className="panel">
-                  <p>{tr('尚未选择总览卡片')}</p>
-                  <button
-                    className="text"
-                    onClick={() => {
-                      setPage('settings');
-                      setSettingsSection('display');
-                    }}
-                  >
-                    {tr('设置显示卡片')}
-                  </button>
-                </section>
-              )}
-              {!!overview.missing.length && (
-                <div className="notice warning">
-                  {tr('缺少')}
-                  {overview.missing.join('、')} {tr('到')}
-                  {user.baseCurrency} {tr('的汇率。以下仅展示已能换算的部分，不能作为完整总额。')}
-                  <button className="text" onClick={() => setPage('settings')}>
-                    {tr('设置汇率')}
-                  </button>
-                </div>
-              )}
-              {!!overview.missingValuations?.length && (
-                <div className="notice warning">
-                  {tr('待估值')}：{overview.missingValuations.map((p) => p.name).join('、')} ·{' '}
-                  {tr('缺少报价，当前总额不完整。')}
-                </div>
-              )}
-              <div
-                className="metrics"
-                hidden={
-                  !['assets', 'liabilities', 'net'].some((key) =>
-                    (user.overviewCards ?? allOverviewCards).includes(key),
-                  )
-                }
-              >
-                {[
-                  [tr('总资产'), overview.assets, 'asset'],
-                  [tr('总负债'), overview.liabilities, 'debt'],
-                  [tr('净资产'), overview.net, 'net'],
-                ]
-                  .filter(([, , cls]) =>
-                    (user.overviewCards ?? allOverviewCards).includes(
-                      cls === 'asset' ? 'assets' : cls === 'debt' ? 'liabilities' : cls,
-                    ),
-                  )
-                  .map(([title, value, cls]) => (
-                    <section className={'metric ' + cls} key={title}>
-                      <div>
-                        <span>
-                          {title}
-                          {!overview.complete ? tr('（部分）') : ''}
-                        </span>
-                        <ArrowUpRight size={18} />
-                      </div>
-                      <strong
-                        className={
-                          cls === 'debt' || value.startsWith('-') ? 'danger-text' : 'income-text'
-                        }
-                      >
-                        {money(value, user.baseCurrency)}
-                      </strong>
-                      <small>
-                        {title === tr('净资产')
-                          ? tr('总资产 − 总负债')
-                          : title === tr('总资产')
-                            ? tr('账户资产 + 独立资产')
-                            : tr('负债账户 + 独立债务')}
-                      </small>
-                    </section>
-                  ))}
-              </div>
-              <div
-                className="dashboard-grid single-card"
-                hidden={!(user.overviewCards ?? allOverviewCards).includes('trend')}
-              >
-                <section
-                  className="panel"
-                  hidden={!(user.overviewCards ?? allOverviewCards).includes('trend')}
-                >
-                  <div className="panel-title">
-                    <h2>{tr('净资产轨迹')}</h2>
-                    <span className="badge">{tr('按业务日期')}</span>
-                  </div>
-                  <div className="actions overview-filters">
-                    <label>
-                      {tr('开始')}
-                      <input
-                        type="date"
-                        value={rangeFrom}
-                        max={rangeTo}
-                        onChange={(e) => {
-                          if (e.target.value) {
-                            defaultTrendRange.current = false;
-                            setRangeFrom(e.target.value);
-                          }
-                        }}
-                      />
-                    </label>
-                    <label>
-                      {tr('结束')}
-                      <input
-                        type="date"
-                        value={rangeTo}
-                        min={rangeFrom}
-                        max={today()}
-                        onChange={(e) => {
-                          if (e.target.value) {
-                            defaultTrendRange.current = false;
-                            setRangeTo(e.target.value);
-                          }
-                        }}
-                      />
-                    </label>
-                    <select
-                      aria-label={tr('统计粒度')}
-                      value={grain}
-                      onChange={(e) => setGrain(e.target.value)}
-                    >
-                      <option value="day">{tr('日（最多366天）')}</option>
-                      <option value="week">{tr('周（最多3年）')}</option>
-                      <option value="month">{tr('月（最多10年）')}</option>
-                    </select>
-                  </div>
-                  <p className="muted">
-                    {tr(
-                      '默认最近90天，从实际有记录的日期开始；周一至周日及自然月取期末余额，变化归因累计区间内每日变化，首尾不足周期按实际范围。',
-                    )}
-                  </p>
-                  <NetWorthChart
-                    rows={overview.trend}
-                    base={user.baseCurrency}
-                    from={rangeFrom}
-                    to={rangeTo}
-                  />
-                  <p className="muted">
-                    {tr('按当时可用汇率重放；更正历史后重新计算。归档项目仍计入。')}
-                  </p>
-                </section>
-              </div>
-              <section
-                className="panel"
-                hidden={!(user.overviewCards ?? allOverviewCards).includes('recent')}
-              >
-                <div className="panel-title">
-                  <h2>{tr('最近变化')}</h2>
-                  <button className="text" onClick={() => setPage('history')}>
-                    {tr('查看全部 →')}
-                  </button>
-                </div>
-                <HistoryTable
-                  rows={overview.recent.slice(0, 6)}
-                  open={(id) => {
-                    setSelected(id);
-                    setPage(overview.recent.find((h) => h.positionId === id)?.kind || 'account');
-                  }}
-                />
-              </section>
-              <div className="fx-caption">
-                {tr('本位币')}
-                {user.baseCurrency} {tr('· 汇率日期：')}
-                {[
-                  ...new Set(
-                    overview.items
-                      .filter((i) => i.currency !== user.baseCurrency && i.rateDate)
-                      .map((i) => i.rateDate),
-                  ),
-                ].join(' / ') || tr('尚无外币汇率')}{' '}
-                {tr('· 每日尝试更新，失败保留已有数据；旧日期汇率可能产生换算偏差。')}
-              </div>
-              {(user.overviewCards ?? allOverviewCards).includes('attribution') &&
-                overview.trend.length > 1 && (
-                  <details className="panel attribution">
-                    <summary>{tr('变化归因')}</summary>
-                    <div className="table-wrap">
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>{tr('日期')}</th>
-                            <th>{tr('余额 / 估值变化')}</th>
-                            <th>{tr('汇率变化')}</th>
-                            <th>{tr('净资产')}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {overview.trend.slice(-10).map((r) => (
-                            <tr key={r.date}>
-                              <td>{r.date}</td>
-                              <td>
-                                {r.balanceChange === null || r.balanceChange === undefined
-                                  ? '—'
-                                  : money(r.balanceChange, user.baseCurrency)}
-                              </td>
-                              <td>
-                                {r.fxChange === null || r.fxChange === undefined
-                                  ? '—'
-                                  : money(r.fxChange, user.baseCurrency)}
-                              </td>
-                              <td>
-                                {r.complete ? money(r.net, user.baseCurrency) : tr('汇率不完整')}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </details>
-                )}
-            </>
+            <Dashboard
+              data={overview}
+              user={user}
+              range={trendRange}
+              setRange={setTrendRange}
+              open={navigateTo}
+              create={(kind) => setModal({ kind })}
+              settings={(section) => {
+                navigateTo('settings');
+                setSettingsSection(section);
+              }}
+              trendError={trendError}
+              retryTrend={() => void load(true, true, false)}
+              recentError={recentError}
+              retryRecent={() => void load(true, false, false)}
+            />
           )}
           {['account', 'asset', 'debt'].includes(page) &&
+            !readError &&
+            (!loading || positions.some((row) => row.kind === page)) &&
+            (!selected || p) &&
             (p ? (
               <>
-                <button className="text back" onClick={() => setSelected(null)}>
-                  <ArrowLeft size={16} />
-                  {tr('返回列表')}
-                </button>
-                <section className="panel detail-summary">
-                  <div>
-                    <span className="badge">
-                      {categoryLabel(p)} ·{' '}
-                      {p.kind === 'debt'
-                        ? tr(p.side === 'asset' ? '借款（待收）' : '欠款（待还）')
-                        : p.side === 'asset'
-                          ? tr('资产')
-                          : tr(
-                              p.kind === 'account' && p.amount.startsWith('-')
-                                ? '溢缴存款'
-                                : '负债',
-                            )}
-                      {p.archived ? tr(' · 已归档') : ''}
-                    </span>
-                    <h2
-                      className={positionAmount(p).startsWith('-') ? 'danger-text' : 'income-text'}
-                    >
-                      {p.valuationAvailable === false
-                        ? tr('待估值')
-                        : money(positionAmount(p), p.currency)}
-                      {p.metalGrams && <small> · {p.metalGrams} g</small>}
-                    </h2>
-                    {p.hidden && <span className="badge">{tr('隐藏资产')}</span>}
-                    <p className="muted" hidden={p.currency === user.baseCurrency}>
-                      {tr('本位币：')}
-                      {p.converted !== null
-                        ? money(positionAmount(p, p.converted || '0'), user.baseCurrency)
-                        : tr(p.valuationAvailable === false ? '待估值' : '缺少汇率')}
-                    </p>
-                    <p className="notes-display">{p.notes || tr('暂无备注')}</p>
-                    {(p.included === false ||
-                      (p.kind === 'asset' && user.includeIndependentAssets === false)) && (
-                      <span className="badge">{tr('不计入总览')}</span>
-                    )}
-                    <small>{tr('币种和资产负债属性创建后固定。归档项目仍计入总览。')}</small>
-                  </div>
-                  <div className="actions">
-                    {p.kind === 'account' && !p.archived && (
-                      <>
-                        <button
-                          className="primary"
-                          onClick={() => setModal({ kind: 'transfer', p })}
-                        >
-                          {tr('转账')}
-                        </button>
-                        <button
-                          hidden={p.side !== 'asset'}
-                          className="secondary"
-                          onClick={() => setModal({ kind: 'debt-payment', p })}
-                        >
-                          {tr('收款 / 还款')}
-                        </button>
-                      </>
-                    )}
-                    {p.kind === 'debt' && !p.archived && (
-                      <>
-                        <button
-                          className="primary"
-                          onClick={() =>
-                            setModal({
-                              kind: 'debt-payment',
-                              p,
-                              operation: p.side === 'asset' ? 'collect' : 'repay',
-                            })
-                          }
-                        >
-                          {operationLabel(p.side === 'asset' ? 'collect' : 'repay')}
-                        </button>
-                      </>
-                    )}
-                    <button
-                      className="secondary danger-text"
-                      disabled={busy}
-                      onClick={() => setModal({ kind: 'delete-position', p })}
-                    >
-                      删除{deletionLabel(p)}
-                    </button>
-                    <button className="secondary" onClick={() => setModal({ kind: 'edit', p })}>
-                      {tr('编辑资料')}
-                    </button>
-                    <button
-                      className="secondary"
-                      disabled={busy}
-                      onClick={() =>
-                        void act(
-                          () =>
-                            api('/positions/' + p.id, 'PATCH', {
-                              name: p.name,
-                              category: p.category,
-                              groupName: p.groupName,
-                              notes: p.notes,
-                              archived: !p.archived,
-                              hidden: p.hidden,
-                            }),
-                          p.archived ? tr('项目已恢复') : tr('项目已归档'),
-                        )
-                      }
-                    >
-                      {p.archived ? tr('恢复项目') : tr('归档项目')}
-                    </button>
-                    <button
-                      className="primary"
-                      disabled={p.archived}
-                      onClick={() => setModal({ kind: 'revision', p })}
-                    >
-                      {tr('更新')}
-                      {p.kind === 'asset' ? tr('估值') : tr('余额')}
-                    </button>
-                  </div>
-                </section>
+                <PositionSummary
+                  key={p.id}
+                  position={p}
+                  user={user}
+                  busy={busy}
+                  onAction={(kind) => setModal({ kind, p })}
+                  archive={() =>
+                    void act(
+                      () =>
+                        api('/positions/' + p.id, 'PATCH', {
+                          name: p.name,
+                          category: p.category,
+                          archived: !p.archived,
+                        }),
+                      tr(p.archived ? '项目已恢复' : '项目已归档'),
+                    )
+                  }
+                />
                 {p.kind === 'asset' && p.category === 'gold' && (
-                  <MetalPanel position={p} refresh={() => load(false, true)} />
+                  <MetalPanel readOnly={!canWrite} position={p} refresh={() => load(false, true)} />
                 )}
                 {p.kind === 'debt' && (
                   <section className="panel">
                     <div className="panel-title">
                       <h2>{tr('关联资产与账户')}</h2>
-                      <button className="text" onClick={() => setModal({ kind: 'links', p })}>
-                        {tr('管理关联')}
-                      </button>
+                      {canWrite && (
+                        <button className="text" onClick={() => setModal({ kind: 'links', p })}>
+                          {tr('管理关联')}
+                        </button>
+                      )}
                     </div>
                     <p className="muted">{tr('只展示关系，不改变资产或债务的统计。')}</p>
                     {p.outgoing.length ? (
@@ -1678,8 +1499,7 @@ export default function App() {
                           className="secondary"
                           key={l.targetId}
                           onClick={() => {
-                            setSelected(l.targetId);
-                            setPage(l.target.kind);
+                            navigateTo(l.target.kind, l.targetId);
                           }}
                         >
                           {l.target.name}
@@ -1697,14 +1517,32 @@ export default function App() {
                       '每次更新保留独立历史，同日按记录顺序展示。错误记录可单独更正，后续变化自动重算。',
                     )}
                   </p>
-                  <HistoryTable
-                    rows={historyRows}
-                    correct={p.archived ? undefined : (h) => void correctHistory(h)}
-                    remove={p.archived ? undefined : deleteHistory}
-                    busy={busy}
-                  />
-                  {historyCursor && (
-                    <button disabled={loading} onClick={() => void more('history')}>
+                  {loading || readingDetail ? (
+                    <p role="status">{tr('正在加载…')}</p>
+                  ) : detailError ? (
+                    <div className="reload-note" role="alert">
+                      <span>{tr(detailError)}</span>
+                      <button
+                        className="secondary"
+                        onClick={() => void readDetailHistory(p.id, !!user.revealed)}
+                      >
+                        {tr('重试')}
+                      </button>
+                    </div>
+                  ) : (
+                    <HistoryTable
+                      rows={historyRows}
+                      correct={!canWrite || p.archived ? undefined : (h) => void correctHistory(h)}
+                      remove={!canWrite || p.archived ? undefined : deleteHistory}
+                      busy={busy}
+                    />
+                  )}
+                  {!loading && !readingDetail && historyCursor && (
+                    <button
+                      className="secondary more-history"
+                      disabled={loading || loadingMore}
+                      onClick={() => void more('history')}
+                    >
                       {tr('加载更早记录')}
                     </button>
                   )}
@@ -1714,7 +1552,17 @@ export default function App() {
               <section
                 className={page === 'account' && quickMode ? 'panel quick-account-panel' : 'panel'}
               >
-                <div className="actions account-tools">
+                <div className="position-filters">
+                  <label className="position-search">
+                    <Search size={17} aria-hidden="true" />
+                    <input
+                      type="search"
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      placeholder={tr('搜索名称、分组或币种')}
+                      aria-label={tr('搜索名称、分组或币种')}
+                    />
+                  </label>
                   <button
                     type="button"
                     className={showArchived ? 'primary' : 'secondary'}
@@ -1737,14 +1585,16 @@ export default function App() {
                         (quickMode ? 'account-tools-quick' : 'account-tools-browse')
                       }
                     >
-                      <button
-                        className={quickMode ? 'primary' : 'secondary'}
-                        aria-pressed={quickMode}
-                        disabled={busy}
-                        onClick={toggleQuickMode}
-                      >
-                        {tr(quickMode ? '退出快速记账' : '快速记账')}
-                      </button>
+                      {canWrite && (
+                        <button
+                          className={quickMode ? 'primary' : 'secondary'}
+                          aria-pressed={quickMode}
+                          disabled={busy}
+                          onClick={toggleQuickMode}
+                        >
+                          {tr(quickMode ? '退出快速记账' : '快速记账')}
+                        </button>
+                      )}
                       {quickMode && (
                         <button
                           className={quickMarkMode ? 'primary' : 'secondary'}
@@ -1829,7 +1679,7 @@ export default function App() {
                       </select>
                       <button
                         className="secondary"
-                        hidden={quickMode}
+                        hidden={quickMode || !canWrite}
                         disabled={busy || groups.length < 2}
                         onClick={() => setModal({ kind: 'group-order', groups: [...groups] })}
                       >
@@ -1849,7 +1699,7 @@ export default function App() {
                     )}
                   </>
                 )}
-                {page === 'asset' && (
+                {page === 'asset' && canWrite && (
                   <>
                     <div className="actions account-tools">
                       <button
@@ -1937,7 +1787,10 @@ export default function App() {
                                 assetValueMode &&
                                 (p.archived || p.category === 'gold')) ||
                               (!!quickTransfer && p.archived) ||
-                              (quickMode && quickMarkMode && (p.side !== 'liability' || p.archived))
+                              (page === 'account' &&
+                                quickMode &&
+                                quickMarkMode &&
+                                (p.side !== 'liability' || p.archived))
                             }
                             key={p.id}
                             onClick={() =>
@@ -1956,66 +1809,42 @@ export default function App() {
                                         : setSelected(p.id)
                             }
                           >
-                            <div>
-                              <span className="position-icon">
-                                {p.iconId ? (
-                                  <img src={iconUrl(p.iconId)} alt={tr('账户图标')} />
-                                ) : p.kind === 'asset' ? (
-                                  <Landmark />
-                                ) : p.kind === 'debt' ? (
-                                  <HandCoins />
-                                ) : (
-                                  <Wallet />
-                                )}
-                              </span>
-                              <ArrowUpRight size={18} />
+                            <PositionIcon position={p} />
+                            <div className="position-identity">
+                              <h3>{p.name}</h3>
+                              {isPaidForMonth(p, repaymentMonth) && (
+                                <span className="badge repayment-paid">{tr('本月已还款')}</span>
+                              )}
+                              {quickMode && page === 'account' && isBookedToday(p, businessDay) && (
+                                <span className="badge repayment-paid">{tr('当天有记账记录')}</span>
+                              )}
+                              {assetQuickMode && page === 'asset' && !excluded(p, user) && (
+                                <span className="badge repayment-paid">{tr('计入总资产')}</span>
+                              )}
+                              {excluded(p, user) && (
+                                <span className="badge">{tr('不计入总览')}</span>
+                              )}
+                              <p className="position-secondary">{classification(p)}</p>
                             </div>
-                            <h3>{p.name}</h3>
-                            {isPaidForMonth(p, repaymentMonth) && (
-                              <span className="badge repayment-paid">{tr('本月已还款')}</span>
-                            )}
-                            {quickMode && page === 'account' && isBookedToday(p, businessDay) && (
-                              <span className="badge repayment-paid">{tr('当天有记账记录')}</span>
-                            )}
-                            {assetQuickMode && page === 'asset' && p.included !== false && (
-                              <span className="badge repayment-paid">{tr('计入总资产')}</span>
-                            )}
-                            {(p.included === false ||
-                              (p.kind === 'asset' && user.includeIndependentAssets === false)) && (
-                              <span className="badge">{tr('不计入总览')}</span>
-                            )}
-                            <p className="position-secondary">
-                              {categoryLabel(p)} ·{' '}
-                              {p.kind === 'debt'
-                                ? tr(p.side === 'asset' ? '借款（待收）' : '欠款（待还）')
-                                : p.side === 'asset'
-                                  ? tr('资产')
-                                  : tr(
-                                      p.kind === 'account' && p.amount.startsWith('-')
-                                        ? '溢缴存款'
-                                        : '负债',
-                                    )}
-                              {p.archived ? tr(' · 已归档') : ''}
-                            </p>
-                            <strong
-                              className={
-                                positionAmount(p).startsWith('-') ? 'danger-text' : 'income-text'
-                              }
-                            >
-                              {p.valuationAvailable === false
-                                ? tr('待估值')
-                                : money(positionAmount(p), p.currency)}
-                              {p.metalGrams && <small> · {p.metalGrams} g</small>}
-                            </strong>
-                            <small
-                              className="position-secondary"
-                              hidden={p.currency === user.baseCurrency}
-                            >
-                              {tr('折合')}{' '}
-                              {p.converted === null
-                                ? tr(p.valuationAvailable === false ? '待估值' : '缺少汇率')
-                                : money(positionAmount(p, p.converted || '0'), user.baseCurrency)}
-                            </small>
+                            <div className="position-amount">
+                              <strong
+                                className={positionAmount(p).startsWith('-') ? 'danger-text' : ''}
+                              >
+                                {p.valuationAvailable === false
+                                  ? tr('待估值')
+                                  : money(positionAmount(p), p.currency)}
+                                {p.metalGrams && <small> · {p.metalGrams} g</small>}
+                              </strong>
+                              <small
+                                className="position-secondary"
+                                hidden={p.currency === user.baseCurrency}
+                              >
+                                {tr('折合')}{' '}
+                                {p.converted === null
+                                  ? tr(p.valuationAvailable === false ? '待估值' : '缺少汇率')
+                                  : money(positionAmount(p, p.converted || '0'), user.baseCurrency)}
+                              </small>
+                            </div>
                           </button>
                         </Fragment>
                       ))}
@@ -2023,6 +1852,15 @@ export default function App() {
                 ) : positions.some((p) => p.kind === page) ? (
                   <p className="muted" role="status">
                     {tr('当前筛选下没有项目，可切换筛选查看其他项目。')}
+                    <button
+                      className="text"
+                      onClick={() => {
+                        resetFilters();
+                        setShowArchived(true);
+                      }}
+                    >
+                      {tr('清除筛选并显示全部')}
+                    </button>
                   </p>
                 ) : (
                   <Empty
@@ -2072,13 +1910,7 @@ export default function App() {
                         busy={busy}
                         changeSource={() => setQuickTransfer({})}
                         changeTarget={() => setQuickTransfer({ sourceId: quickTransfer.sourceId })}
-                        submit={(data) =>
-                          void act(async () => {
-                            const result = await saveQuickMovement(data, tr('转账'));
-                            setQuickTransfer(null);
-                            return result;
-                          }, tr('转账已完成'))
-                        }
+                        submit={(data) => submitMovement(data, true)}
                       />
                     )
                   )}
@@ -2089,154 +1921,101 @@ export default function App() {
           )}
           {page === 'history' && (
             <>
-              <section className="panel">
-                <div className="actions">
-                  <label>
-                    {tr('开始')}
-                    <input
-                      type="date"
-                      value={rangeFrom}
-                      max={rangeTo}
-                      onChange={(e) => {
-                        if (e.target.value) {
-                          defaultTrendRange.current = false;
-                          setRangeFrom(e.target.value);
-                        }
-                      }}
-                    />
-                  </label>
-                  <label>
-                    {tr('结束')}
-                    <input
-                      type="date"
-                      value={rangeTo}
-                      min={rangeFrom}
-                      max={today()}
-                      onChange={(e) => {
-                        if (e.target.value) {
-                          defaultTrendRange.current = false;
-                          setRangeTo(e.target.value);
-                        }
-                      }}
-                    />
-                  </label>
-                </div>
-                <h2>{tr('资金往来')}</h2>
-                {transfers.length ? (
-                  <div className="transfer-list">
-                    {transfers.map((t) => (
-                      <article key={t.id}>
-                        <div>
-                          <strong>
-                            {operationLabel(t.operation || 'transfer')} ·
-                            <button
-                              className="text"
-                              onClick={() => {
-                                setSelected(t.sourceId);
-                                setPage(t.source.kind);
-                              }}
-                            >
-                              {t.source.name}
-                            </button>
-                            {' ↔ '}
-                            <button
-                              className="text"
-                              onClick={() => {
-                                setSelected(t.targetId);
-                                setPage(t.target.kind);
-                              }}
-                            >
-                              {t.target.name}
-                            </button>
-                          </strong>
-                          <small>{displayTime(t.date)}</small>
-                        </div>
-                        <p>
-                          {money(t.amount, t.sourceCurrency)} →{' '}
-                          {money(t.received, t.targetCurrency)} {tr('· 手续费')}
-                          {money(t.fee, t.sourceCurrency)}
-                        </p>
-                        {t.notes && <p className="muted notes-display">{t.notes}</p>}
-                        <div className="actions record-actions">
-                          <button
-                            className="text"
-                            disabled={busy}
-                            onClick={() => setModal({ kind: 'transfer-edit', transfer: t })}
-                          >
-                            {tr('修改')}
-                          </button>
-                          <button
-                            className="text danger-text"
-                            disabled={busy}
-                            onClick={() => {
-                              setError('');
-                              setModal({ kind: 'delete-record', transfer: t });
-                            }}
-                          >
-                            {tr('删除')}
-                          </button>
-                        </div>
-                      </article>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="muted">{tr('暂无转账记录。')}</p>
-                )}
-                {transferCursor && (
-                  <button disabled={loading} onClick={() => void more('transfers')}>
-                    {tr('加载更早转账')}
-                  </button>
-                )}
-                <h2>{tr('全部金额变化')}</h2>
-                <p className="muted">
-                  {tr('原币绝对余额记录；负债减少即还款。选择项目可查看详情并更正。')}
-                </p>
-                <HistoryTable
-                  rows={historyRows}
-                  correct={(h) => void correctHistory(h)}
-                  remove={deleteHistory}
-                  busy={busy}
-                  open={(id) => {
-                    setSelected(id);
-                    setPage(historyRows.find((h) => h.positionId === id)?.kind || 'account');
-                  }}
+              <section className="panel history-panel">
+                <HistoryFilters
+                  key={String(user.revealed)}
+                  kind={historyKind}
+                  setKind={setHistoryKind}
+                  filter={historyFilter}
+                  apply={setHistoryFilter}
+                  report={report}
                 />
-                {historyCursor && (
-                  <button disabled={loading} onClick={() => void more('history')}>
-                    {tr('加载更早记录')}
-                  </button>
+                {!loading && !readError && historyKind === 'transfers' && (
+                  <>
+                    <MovementHistory
+                      rows={transfers}
+                      filtered={Object.values(historyFilter).some(Boolean)}
+                      busy={busy}
+                      hiddenMenus={hiddenMenus}
+                      open={navigateTo}
+                      edit={
+                        canWrite
+                          ? (transfer) => setModal({ kind: 'transfer-edit', transfer })
+                          : undefined
+                      }
+                      remove={
+                        canWrite
+                          ? (transfer) => {
+                              setError('');
+                              setModal({ kind: 'delete-record', transfer });
+                            }
+                          : undefined
+                      }
+                    />
+                    {transferCursor && (
+                      <button
+                        className="secondary more-history"
+                        disabled={loading || loadingMore}
+                        onClick={() => void more('transfers')}
+                      >
+                        {tr('加载更早转账')}
+                      </button>
+                    )}
+                  </>
+                )}
+                {!loading && !readError && historyKind === 'history' && (
+                  <>
+                    <p className="muted">{tr('按发生时间倒序显示，金额保留原币。')}</p>
+                    <HistoryTable
+                      rows={historyRows}
+                      filtered={Object.values(historyFilter).some(Boolean)}
+                      correct={canWrite ? (h) => void correctHistory(h) : undefined}
+                      remove={canWrite ? deleteHistory : undefined}
+                      busy={busy}
+                      hiddenMenus={hiddenMenus}
+                      open={(h) => navigateTo(h.kind, h.positionId)}
+                    />
+                    {historyCursor && (
+                      <button
+                        className="secondary more-history"
+                        disabled={loading || loadingMore}
+                        onClick={() => void more('history')}
+                      >
+                        {tr('加载更早记录')}
+                      </button>
+                    )}
+                  </>
                 )}
               </section>
             </>
           )}
-          {page === 'schedules' && (
+          {page === 'schedules' && plans && !readError && (
             <section className="panel">
               <SchedulePanel
-                accounts={positions.filter((p) => p.kind === 'account' && !p.archived)}
-                refresh={() => load(false, true)}
+                readOnly={!canWrite}
+                accounts={positions}
+                rows={plans}
+                createAccount={
+                  hiddenMenus.includes('account') ? undefined : () => setModal({ kind: 'account' })
+                }
+                report={report}
+                refresh={() => setDataVersion((value) => value + 1)}
               />
             </section>
           )}
           {page === 'calendar' && (
-            <Calendar revealed={!!user.revealed} refreshVersion={calendarRefresh} />
+            <Calendar
+              syncProfile={() => void load(true, false, false)}
+              revealed={!!user.revealed}
+              baseCurrency={user.baseCurrency}
+              refreshVersion={calendarRefresh}
+              report={report}
+            />
           )}
           {page === 'admin' && user.role === 'admin' && <AdminPanel user={user} report={report} />}
           {page === 'settings' && (
             <>
               <div className={'settings-layout' + (settingsSection ? ' settings-detail-open' : '')}>
-                <label className="settings-category">
-                  <span>{tr('设置分类')}</span>
-                  <select
-                    value={settingsSection || 'general'}
-                    onChange={(event) => setSettingsSection(event.target.value)}
-                  >
-                    {settingsItems.map(({ key, label }) => (
-                      <option key={key} value={key}>
-                        {tr(label)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
                 <nav className="settings-list" aria-label={tr('设置分类')}>
                   {settingsItems.map(({ key, label, Icon }) => (
                     <button
@@ -2249,17 +2028,22 @@ export default function App() {
                       <ChevronRight size={18} aria-hidden="true" />
                     </button>
                   ))}
-                  {availablePages(['schedules', 'admin'], hiddenMenus, user.role).map((key) => (
-                    <button key={key} onClick={() => navigateTo(key)}>
-                      {key === 'admin' ? (
-                        <UserRound className="settings-row-icon" size={20} aria-hidden="true" />
-                      ) : (
-                        <CalendarDays className="settings-row-icon" size={20} aria-hidden="true" />
-                      )}
-                      <span>{tr(labels[key])}</span>
-                      <ChevronRight size={18} aria-hidden="true" />
-                    </button>
-                  ))}
+                  {!desktopNavigation &&
+                    availablePages(['schedules', 'admin'], hiddenMenus, user.role).map((key) => (
+                      <button key={key} onClick={() => navigateTo(key)}>
+                        {key === 'admin' ? (
+                          <UserRound className="settings-row-icon" size={20} aria-hidden="true" />
+                        ) : (
+                          <CalendarDays
+                            className="settings-row-icon"
+                            size={20}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span>{tr(labels[key])}</span>
+                        <ChevronRight size={18} aria-hidden="true" />
+                      </button>
+                    ))}
                 </nav>
                 <div className="settings-detail">
                   <button className="text settings-back" onClick={() => setSettingsSection('')}>
@@ -2271,10 +2055,16 @@ export default function App() {
                   )}
                   {settingsSection === 'icons' && (
                     <section className="panel">
-                      <IconLibrary />
+                      <IconLibrary readOnly={!canWrite} />
                     </section>
                   )}
-                  {settingsSection === 'agent' && <AgentConnections changed={() => void load()} />}
+                  {settingsSection === 'agent' && (
+                    <AgentConnections
+                      key={user.role}
+                      readOnly={!canWrite}
+                      changed={() => void load()}
+                    />
+                  )}
                   {settingsSection === 'security' && (
                     <section className="panel">
                       <h2>{tr('账号与密码')}</h2>
@@ -2360,7 +2150,23 @@ export default function App() {
                         {user.username}
                         {tr('。切换本位币会重新换算整个历史，原币数据保留。')}
                       </p>
-                      <LanguagePicker />
+                      <div className="browser-preferences">
+                        <LanguagePicker />
+                        <label>
+                          {tr('外观')}
+                          <select
+                            aria-label={tr('外观')}
+                            value={appearance}
+                            onChange={(event) => choose(event.target.value)}
+                          >
+                            {Object.entries(appearanceOptions).map(([key, name]) => (
+                              <option key={key} value={key}>
+                                {tr(name)}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
                       <label className="default-page-picker">
                         {tr('默认打开的页面')}
                         <select
@@ -2394,34 +2200,36 @@ export default function App() {
                           {tr('在此浏览器登录或打开新入口时使用；刷新保留当前页面。')}
                         </small>
                       </label>
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          const f = new FormData(e.currentTarget);
-                          void act(
-                            () =>
-                              api('/settings', 'PATCH', { baseCurrency: f.get('baseCurrency') }),
-                            tr('设置已保存'),
-                          );
-                        }}
-                      >
-                        <Field label={tr('本位币')}>
-                          <select
-                            name="baseCurrency"
-                            defaultValue={user.baseCurrency}
-                            key={user.baseCurrency}
-                          >
-                            {currencies.map((c) => (
-                              <option key={c}>{c}</option>
-                            ))}
-                          </select>
-                        </Field>
-                        <button className="primary" disabled={busy}>
-                          {tr('保存设置')}
-                        </button>
-                      </form>
+                      {canWrite && (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const f = new FormData(e.currentTarget);
+                            void act(
+                              () =>
+                                api('/settings', 'PATCH', { baseCurrency: f.get('baseCurrency') }),
+                              tr('设置已保存'),
+                            );
+                          }}
+                        >
+                          <Field label={tr('本位币')}>
+                            <select
+                              name="baseCurrency"
+                              defaultValue={user.baseCurrency}
+                              key={user.baseCurrency}
+                            >
+                              {currencies.map((c) => (
+                                <option key={c}>{c}</option>
+                              ))}
+                            </select>
+                          </Field>
+                          <button className="primary" disabled={busy}>
+                            {tr('保存设置')}
+                          </button>
+                        </form>
+                      )}
                     </section>
-                    <section className="panel" hidden={settingsSection !== 'display'}>
+                    <section className="panel" hidden={!canWrite || settingsSection !== 'display'}>
                       <h2>{tr('显示与菜单')}</h2>
                       <form
                         onSubmit={(e) => {
@@ -2488,9 +2296,7 @@ export default function App() {
                                 key={key + String(user.hiddenMenus)}
                                 defaultChecked={!(user.hiddenMenus || []).includes(key)}
                               />
-                              <span className="switch-state" aria-hidden="true">
-                                {tr('显示')}
-                              </span>
+                              <SwitchState />
                             </label>
                           ))}
                         </div>
@@ -2504,9 +2310,7 @@ export default function App() {
                             key={String(user.showNotes)}
                             defaultChecked={user.showNotes !== false}
                           />
-                          <span className="switch-state" aria-hidden="true">
-                            {tr('显示')}
-                          </span>
+                          <SwitchState />
                         </label>
                         <p className="muted">
                           {tr('关闭后隐藏列表、详情及编辑表单中的备注，已有备注仍会保留在备份中。')}
@@ -2530,9 +2334,7 @@ export default function App() {
                                   key,
                                 )}
                               />
-                              <span className="switch-state" aria-hidden="true">
-                                {tr('显示')}
-                              </span>
+                              <SwitchState />
                             </label>
                           ))}
                         </div>
@@ -2541,7 +2343,7 @@ export default function App() {
                         </button>
                       </form>
                     </section>
-                    <section className="panel" hidden={settingsSection !== 'privacy'}>
+                    <section className="panel" hidden={!canWrite || settingsSection !== 'privacy'}>
                       <h2>{tr('登录与隐私')}</h2>
                       <form
                         onSubmit={(e) => {
@@ -2644,6 +2446,7 @@ export default function App() {
                         )}
                       </p>
                       <button
+                        hidden={!canWrite}
                         className="secondary"
                         disabled={busy}
                         onClick={() =>
@@ -2695,8 +2498,10 @@ export default function App() {
                       />
                     )}
                   </section>
-                  {settingsSection === 'rates' && <MetalPanel refresh={() => load(false, true)} />}
-                  <section className="panel" hidden={settingsSection !== 'clear'}>
+                  {settingsSection === 'rates' && (
+                    <MetalPanel readOnly={!canWrite} refresh={() => load(false, true)} />
+                  )}
+                  <section className="panel" hidden={!canWrite || settingsSection !== 'clear'}>
                     <h2 className="danger-text">{tr('清空本账号数据')}</h2>
                     <p className="muted">
                       {tr(
@@ -2771,51 +2576,53 @@ export default function App() {
                         <Download size={16} />
                         {tr('下载我的数据备份')}
                       </button>{' '}
-                      <label className="secondary file-button">
-                        <Upload size={16} />
-                        {tr('选择备份并验证')}
-                        <input
-                          type="file"
-                          accept=".zip,application/zip"
-                          disabled={busy}
-                          onChange={async (e) => {
-                            setBackup(null);
-                            setPreview(null);
-                            setError('');
-                            const file = e.target.files?.[0];
-                            if (!file) return;
-                            const uploadSession = sessionGeneration.current;
-                            setBusy(true);
-                            try {
-                              if (file.size > 512 * 1024 * 1024)
-                                throw new Error(tr('ZIP 文件不能超过 512 MB（不限制记录条数）'));
-                              const form = new FormData();
-                              form.append('file', file);
-                              const response = await fetch('/api/backup/upload', {
-                                method: 'POST',
-                                body: form,
-                                credentials: 'same-origin',
-                              });
-                              const result = await response.json();
-                              if (!response.ok)
-                                throw new ApiError(
-                                  result.message || tr('ZIP 验证失败'),
-                                  response.status,
-                                );
-                              if (uploadSession !== sessionGeneration.current) return;
-                              setBackup(result.token);
-                              setPreview(result);
-                            } catch (err) {
-                              if (uploadSession === sessionGeneration.current) report(err);
-                            } finally {
-                              setBusy(false);
-                              e.target.value = '';
-                            }
-                          }}
-                        />
-                      </label>
+                      {canWrite && (
+                        <label className="secondary file-button">
+                          <Upload size={16} />
+                          {tr('选择备份并验证')}
+                          <input
+                            type="file"
+                            accept=".zip,application/zip"
+                            disabled={busy}
+                            onChange={async (e) => {
+                              setBackup(null);
+                              setPreview(null);
+                              setError('');
+                              const file = e.target.files?.[0];
+                              if (!file) return;
+                              const uploadSession = sessionGeneration.current;
+                              setBusy(true);
+                              try {
+                                if (file.size > 512 * 1024 * 1024)
+                                  throw new Error(tr('ZIP 文件不能超过 512 MB（不限制记录条数）'));
+                                const form = new FormData();
+                                form.append('file', file);
+                                const response = await fetch('/api/backup/upload', {
+                                  method: 'POST',
+                                  body: form,
+                                  credentials: 'same-origin',
+                                });
+                                const result = await response.json();
+                                if (!response.ok)
+                                  throw new ApiError(
+                                    result.message || tr('ZIP 验证失败'),
+                                    response.status,
+                                  );
+                                if (uploadSession !== sessionGeneration.current) return;
+                                setBackup(result.token);
+                                setPreview(result);
+                              } catch (err) {
+                                if (uploadSession === sessionGeneration.current) report(err);
+                              } finally {
+                                setBusy(false);
+                                e.target.value = '';
+                              }
+                            }}
+                          />
+                        </label>
+                      )}
                     </div>
-                    {preview && (
+                    {canWrite && preview && (
                       <div className="import-preview">
                         <h3>{tr('导入预览')}</h3>
                         <p>
@@ -2861,7 +2668,6 @@ export default function App() {
               </div>
             </>
           )}
-          <footer>{tr('WorthPath · 记录你的积累，理解你的财富')}</footer>
         </div>
       </main>
       {clearConfirmation > 0 && (
@@ -2976,7 +2782,9 @@ export default function App() {
               ? modal.h.name
               : modal.transfer?.source.name + ' ↔ ' + modal.transfer?.target.name}
           </p>
-          <p className="muted">{displayTime(modal.h ? modal.h.time || modal.h.date : modal.transfer!.date)}</p>
+          <p className="muted">
+            {displayTime(modal.h ? modal.h.time || modal.h.date : modal.transfer!.date)}
+          </p>
           <p>
             {tr(
               modal.transfer ||
@@ -2989,7 +2797,7 @@ export default function App() {
           <p className="danger-text">{tr('删除后无法撤销，请确认已保存所需备份。')}</p>
 
           <div className="modal-actions clear-confirm-actions">
-            <button autoFocus disabled={busy} onClick={() => setModal(null)}>
+            <button className="secondary" autoFocus disabled={busy} onClick={() => setModal(null)}>
               {tr('取消')}
             </button>
             <button
@@ -3020,77 +2828,30 @@ export default function App() {
             if (!busy) setModal(null);
           }}
         >
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const t = modal.transfer!,
-                f = Object.fromEntries(new FormData(e.currentTarget));
+          <MovementEditor
+            row={modal.transfer}
+            busy={busy}
+            save={(id, data) =>
               void act(
-                () =>
-                  api('/transfers/' + t.id, 'PUT', {
-                    ...f,
-                    sourceId: t.sourceId,
-                    targetId: t.targetId,
-                    operation: t.operation,
-                  }),
+                () => api('/transfers/' + id, 'PUT', data),
                 tr('记录已修改，余额和日历已更新'),
-              );
-            }}
-          >
-            <p>
-              {modal.transfer.source.name} ↔ {modal.transfer.target.name}
-            </p>
-            <Field label={tr('转出金额（') + modal.transfer.sourceCurrency + '）'}>
-              <input
-                name="amount"
-                required
-                inputMode="decimal"
-                defaultValue={modal.transfer.amount}
-              />
-            </Field>
-            <Field label={tr('实际到账（') + modal.transfer.targetCurrency + '）'}>
-              <input
-                name="received"
-                required
-                inputMode="decimal"
-                defaultValue={modal.transfer.received}
-              />
-            </Field>
-            <Field label={tr('手续费 / 优惠（') + modal.transfer.sourceCurrency + '）'}>
-              <input name="fee" required inputMode="decimal" defaultValue={modal.transfer.fee} />
-            </Field>
-            <Field label={tr('记录时间（UTC+8）')}>
-              <input
-                name="date"
-                type="datetime-local"
-                required
-                max={nowMinute()}
-                defaultValue={modal.transfer.date}
-              />
-            </Field>
-            <Field label={tr('备注')}>
-              <textarea name="notes" maxLength={2000} defaultValue={modal.transfer.notes} />
-            </Field>
-
-            <button className="primary" disabled={busy}>
-              {tr(busy ? '正在保存…' : '保存')}
-            </button>
-          </form>
+              )
+            }
+          />
         </Modal>
       )}
       {modal && !['transfer-edit', 'delete-record', 'group-order'].includes(modal.kind) && (
         <Modal
+          key={modal.kind}
           title={
-            modal.kind === 'debt-payment'
-              ? modal.p?.kind === 'debt'
-                ? operationLabel(modal.p.side === 'asset' ? 'collect' : 'repay')
-                : tr('收款 / 还款')
-              : modal.kind === 'quick-repayment'
-                ? tr('账户还款')
-                : modal.kind === 'delete-position'
-                  ? '删除' + deletionLabel(modal.p!)
-                  : modal.kind === 'transfer'
-                    ? tr('转账')
+            modal.pending
+              ? tr('提交结果尚未确认')
+              : modal.kind === 'debt-payment' || modal.kind === 'transfer'
+                ? tr('资金往来')
+                : modal.kind === 'quick-repayment'
+                  ? tr('账户还款')
+                  : modal.kind === 'delete-position'
+                    ? tr('删除') + deletionLabel(modal.p!)
                     : modal.kind === 'reveal'
                       ? tr('验证密码以显示隐藏资产')
                       : modal.kind === 'edit'
@@ -3101,10 +2862,12 @@ export default function App() {
                             ? tr('更正历史记录')
                             : modal.kind === 'links'
                               ? tr('管理债务关联')
-                              : tr('新增') + tr(labels[modal.kind])
+                              : tr(newItemLabel[modal.kind] || labels[modal.kind])
           }
           close={() => {
-            if (!busy) setModal(null);
+            if (busy) return;
+            setModal(modal.resume ?? null);
+            if (modal.pending) setDataVersion((n) => n + 1);
           }}
         >
           {modal.kind === 'delete-position' && modal.p ? (
@@ -3127,54 +2890,34 @@ export default function App() {
               target={modal.p}
               accounts={positions}
               busy={busy}
-              submit={(data) =>
-                void act(
-                  () => saveQuickMovement(data, tr('还款')),
-                  tr('还款已保存，双方余额已更新'),
-                )
+              submit={(data) => submitMovement(data, true)}
+              create={() =>
+                setModal({
+                  kind: 'account',
+                  resume: { kind: 'debt-payment', p: modal.p, operation: 'repay' },
+                })
               }
             />
-          ) : ['transfer', 'debt-payment'].includes(modal.kind) ? (
-            movementLoading ? (
-              <p>{tr('正在刷新数据…')}</p>
-            ) : modal.kind === 'transfer' ? (
-              <TransferForm
-                accounts={movementPositions.filter((p) => p.kind === 'account' && !p.archived)}
-                initialSourceId={modal.p?.kind === 'account' ? modal.p.id : undefined}
-                busy={busy}
-                submit={(v) =>
-                  void act(() => api('/transfers', 'POST', v), tr('转账已保存，双方余额已更新'))
-                }
-              />
-            ) : (
-              <DebtPaymentForm
-                accounts={movementPositions.filter(
-                  (p) => p.kind === 'account' && p.side === 'asset' && !p.archived,
-                )}
-                debts={movementPositions.filter((p) => p.kind === 'debt' && !p.archived)}
-                initialAccount={
-                  modal.p?.kind === 'account'
-                    ? modal.p.id
-                    : modal.p?.outgoing.find((link) =>
-                        movementPositions.some(
-                          (p) =>
-                            p.id === link.targetId &&
-                            p.kind === 'account' &&
-                            p.side === 'asset' &&
-                            !p.archived,
-                        ),
-                      )?.targetId
-                }
-                initialDebt={modal.p?.kind === 'debt' ? modal.p.id : undefined}
-                initialOperation={modal.operation}
-                busy={busy}
-                submit={(v) =>
-                  void act(() => api('/transfers', 'POST', v), tr('账户与债务已同步更新'))
-                }
-              />
-            )
+          ) : modal.kind === 'transfer' || modal.kind === 'debt-payment' ? (
+            <MovementForm
+              start={{ kind: modal.kind, p: modal.p, operation: modal.operation }}
+              hiddenMenus={hiddenMenus}
+              busy={busy}
+              report={report}
+              create={(kind, resume) => setModal({ kind, resume })}
+              submit={submitMovement}
+            />
+          ) : modal.pending ? (
+            <SubmissionRecovery
+              pending={modal.pending}
+              busy={busy}
+              canCheck={modal.pending.kind === 'create' || !hiddenMenus.includes('history')}
+              check={() => checkSubmission(modal.pending!)}
+              retry={submitMovement}
+            />
           ) : (
             <form
+              className="entry-form"
               onSubmit={(e) => {
                 e.preventDefault();
                 const f = new FormData(e.currentTarget),
@@ -3209,6 +2952,7 @@ export default function App() {
                             !!modal.quick,
                           ),
                     tr('金额历史已保存，总览已重新计算'),
+                    { kind: 'balance', positionId: mp!.id, day: String(v.date).slice(0, 10) },
                   );
                 } else if (kind === 'edit') {
                   void act(
@@ -3225,7 +2969,7 @@ export default function App() {
                 } else if (kind === 'asset' && v.category === 'gold') {
                   void act(
                     () =>
-                      api('/metals/holdings', 'POST', {
+                      createEntry('/metals/holdings', {
                         name: v.name,
                         currency: v.currency,
                         notes: v.notes,
@@ -3238,6 +2982,7 @@ export default function App() {
                         included: f.has('included'),
                       }),
                     tr('项目已添加'),
+                    { kind: 'create', page: kind },
                   );
                 } else {
                   const category = String(v.category),
@@ -3249,7 +2994,7 @@ export default function App() {
                           : 'asset';
                   void act(
                     () =>
-                      api('/positions', 'POST', {
+                      createEntry('/positions', {
                         ...v,
                         ...(f.has('iconId') ? { iconId: f.get('iconId') || null } : {}),
                         kind,
@@ -3259,288 +3004,300 @@ export default function App() {
                         included: f.get('included') === 'on',
                       }),
                     tr('项目已添加'),
+                    { kind: 'create', page: kind },
                   );
                 }
               }}
             >
-              {modal.kind === 'reveal' && (
-                <Field label={tr('登录密码')}>
-                  <input
-                    name="password"
-                    type="password"
-                    autoComplete="current-password"
-                    required
-                    maxLength={72}
-                  />
-                </Field>
-              )}
-              {['account', 'asset', 'debt', 'edit'].includes(modal.kind) && (
-                <>
-                  <label className="check-line">
+              <div className="form-body">
+                {modal.kind === 'reveal' && (
+                  <Field label={tr('登录密码')}>
                     <input
-                      name="included"
-                      type="checkbox"
-                      defaultChecked={modal.p?.included !== false}
-                    />
-                    {tr('计入资产总览')}
-                  </label>
-                  <p className="muted">
-                    {tr('取消后不参与资产、负债及净资产轨迹，仍可管理和转账。')}
-                  </p>
-                  <label className="check-line">
-                    <input name="hidden" type="checkbox" defaultChecked={modal.p?.hidden} />
-                    {tr('隐藏此项目（密码验证后可查看和编辑）')}
-                  </label>
-                  {(modal.kind === 'account' || modal.p?.kind === 'account') && (
-                    <>
-                      <IconPicker key={modal.p?.id || 'new-account'} initialId={modal.p?.iconId} />
-                      <Field label={tr('账户分组')}>
-                        <input
-                          name="groupName"
-                          maxLength={60}
-                          defaultValue={modal.p?.groupName || ''}
-                          list="account-groups"
-                          placeholder={tr('例如：日常、消费、理财')}
-                        />
-                        <datalist id="account-groups">
-                          {groups.filter(Boolean).map((g) => (
-                            <option key={g} value={g} />
-                          ))}
-                        </datalist>
-                      </Field>
-                    </>
-                  )}
-                  <Field label={tr('名称')}>
-                    <input
-                      name="name"
-                      defaultValue={modal.p?.name}
+                      name="password"
+                      type="password"
+                      autoComplete="current-password"
                       required
-                      maxLength={100}
-                      autoFocus
+                      maxLength={72}
                     />
                   </Field>
-                  <Field label={tr('类别')}>
-                    <select
-                      name="category"
-                      onChange={(e) => setNewAssetCategory(e.target.value)}
-                      defaultValue={modal.p?.category || categories[modal.kind]?.[0][0]}
-                    >
-                      {categories[modal.p?.kind || modal.kind].map(([v, label]) => (
-                        <option key={v} value={v}>
-                          {tr(label)}
-                        </option>
+                )}
+                {['account', 'asset', 'debt', 'edit'].includes(modal.kind) && (
+                  <>
+                    <Field label={tr('名称')}>
+                      <input
+                        name="name"
+                        defaultValue={modal.p?.name}
+                        required
+                        maxLength={100}
+                        autoFocus
+                      />
+                    </Field>
+                    <Field label={tr('类别')}>
+                      <select
+                        name="category"
+                        onChange={(e) => setNewCategory(e.target.value)}
+                        defaultValue={modal.p?.category || categories[modal.kind]?.[0][0]}
+                      >
+                        {categories[modal.p?.kind || modal.kind].map(([v, label]) => (
+                          <option key={v} value={v}>
+                            {tr(label)}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                    {modal.kind === 'account' && ['credit_card', 'loan'].includes(newCategory) && (
+                      <p className="muted">
+                        {tr('负数表示欠款，正数表示溢缴存款；溢缴部分计入总资产。')}
+                      </p>
+                    )}
+                  </>
+                )}
+                {modal.kind === 'debt' && (
+                  <>
+                    <Field label={tr('债务方向')}>
+                      <select name="side" defaultValue="liability">
+                        <option value="liability">{tr('欠款（待还）')}</option>
+                        <option value="asset">{tr('借款（待收）')}</option>
+                      </select>
+                    </Field>
+                    <p className="muted">
+                      {tr(
+                        '已有债务填写剩余本金；新借入或借出可先填0，保存后通过账户联动操作记录资金。',
+                      )}
+                    </p>
+                  </>
+                )}
+                {['account', 'asset', 'debt'].includes(modal.kind) && (
+                  <Field label={tr('原币币种')}>
+                    <select name="currency" defaultValue={user.baseCurrency}>
+                      {currencies.map((c) => (
+                        <option key={c}>{c}</option>
                       ))}
                     </select>
                   </Field>
-                  {modal.kind === 'account' && (
+                )}
+                {['account', 'asset', 'debt', 'revision', 'correction'].includes(modal.kind) &&
+                  !(modal.kind === 'asset' && newCategory === 'gold') && (
+                    <Field
+                      label={
+                        tr(
+                          (modal.p?.kind ?? modal.kind) === 'debt'
+                            ? '剩余本金'
+                            : (modal.p?.kind ?? modal.kind) === 'asset'
+                              ? '当前估值'
+                              : '当前余额',
+                        ) + (modal.p ? '（' + modal.p.currency + '）' : '')
+                      }
+                    >
+                      <input
+                        name="amount"
+                        inputMode="decimal"
+                        required
+                        pattern={
+                          modal.p?.kind === 'account' || modal.kind === 'account'
+                            ? '-?(0|[1-9][0-9]{0,15})(\\.[0-9]{1,8})?'
+                            : '(0|[1-9][0-9]{0,15})(\\.[0-9]{1,8})?'
+                        }
+                        defaultValue={
+                          modal.p
+                            ? accountInputAmount(modal.p, modal.h?.after || modal.p.amount)
+                            : modal.kind === 'debt'
+                              ? '0'
+                              : ''
+                        }
+                        placeholder="0.00"
+                      />
+                    </Field>
+                  )}
+                {modal.kind === 'asset' && newCategory === 'gold' && (
+                  <>
+                    <Field label={tr('贵金属品种')}>
+                      <select name="metalType">
+                        <option value="gold">{tr('黄金')}</option>
+                        <option value="silver">{tr('白银')}</option>
+                      </select>
+                    </Field>
+                    <Field label={tr('重量（克）')}>
+                      <input
+                        name="metalGrams"
+                        required
+                        inputMode="decimal"
+                        pattern="(0|[1-9][0-9]{0,15})([.][0-9]{1,8})?"
+                      />
+                    </Field>
+                    <Field label={tr('买入价（每克，选填）')}>
+                      <input
+                        name="metalCostPerGram"
+                        inputMode="decimal"
+                        pattern="(0|[1-9][0-9]{0,11})([.][0-9]{1,12})?"
+                      />
+                    </Field>
                     <p className="muted">
-                      {tr('信用卡、贷款账户：负数为欠款，正数为溢缴存款；其余账户按实际余额填写。')}
+                      {tr('按克数添加，参考价自动估值；缺少报价时显示待估值，不计为已知零价值。')}
+                    </p>
+                  </>
+                )}
+                {!modal.quick &&
+                  ['account', 'asset', 'debt', 'revision', 'correction'].includes(modal.kind) && (
+                    <Field label={tr('记录时间（UTC+8）')}>
+                      <input
+                        type={'datetime-local'}
+                        name="date"
+                        required
+                        min={'1900-01-01T00:00'}
+                        max={nowMinute()}
+                        defaultValue={modal.h?.time || nowMinute()}
+                      />
+                    </Field>
+                  )}
+                {['revision', 'correction'].includes(modal.kind) &&
+                  modal.p?.kind === 'account' &&
+                  modal.p.side === 'liability' && (
+                    <p className="muted">
+                      {tr('负数表示欠款，正数表示溢缴存款；溢缴部分计入总资产。')}
                     </p>
                   )}
-                </>
-              )}
-              {modal.kind === 'debt' && (
-                <>
-                  <Field label={tr('债务方向')}>
-                    <select name="side" defaultValue="liability">
-                      <option value="liability">{tr('欠款（待还）')}</option>
-                      <option value="asset">{tr('借款（待收）')}</option>
-                    </select>
-                  </Field>
-                  <p className="muted">
-                    {tr(
-                      '已有债务填写剩余本金；新借入或借出可先填0，保存后通过账户联动操作记录资金。',
-                    )}
-                  </p>
-                </>
-              )}
-              {['account', 'asset', 'debt'].includes(modal.kind) && (
-                <Field label={tr('原币币种')}>
-                  <select name="currency" defaultValue={user.baseCurrency}>
-                    {currencies.map((c) => (
-                      <option key={c}>{c}</option>
-                    ))}
-                  </select>
-                </Field>
-              )}
-              {['account', 'asset', 'debt', 'revision', 'correction'].includes(modal.kind) &&
-                !(modal.kind === 'asset' && newAssetCategory === 'gold') && (
-                  <Field
-                    label={
-                      tr(
-                        modal.p?.kind === 'debt'
-                          ? '剩余本金'
-                          : modal.p?.kind === 'asset'
-                            ? '当前估值'
-                            : '当前余额',
-                      ) + (modal.p ? '（' + modal.p.currency + '）' : '')
-                    }
-                  >
-                    <input
-                      name="amount"
-                      inputMode="decimal"
-                      required
-                      pattern={
-                        modal.p?.kind === 'account' || modal.kind === 'account'
-                          ? '-?(0|[1-9][0-9]{0,15})(\\.[0-9]{1,8})?'
-                          : '(0|[1-9][0-9]{0,15})(\\.[0-9]{1,8})?'
-                      }
-                      defaultValue={
-                        modal.p
-                          ? accountInputAmount(modal.p, modal.h?.after || modal.p.amount)
-                          : modal.kind === 'debt'
-                            ? '0'
-                            : ''
-                      }
-                      placeholder="0.00"
-                    />
-                  </Field>
-                )}
-              {modal.kind === 'asset' && newAssetCategory === 'gold' && (
-                <>
-                  <Field label={tr('贵金属品种')}>
-                    <select name="metalType">
-                      <option value="gold">{tr('黄金')}</option>
-                      <option value="silver">{tr('白银')}</option>
-                    </select>
-                  </Field>
-                  <Field label={tr('重量（克）')}>
-                    <input
-                      name="metalGrams"
-                      required
-                      inputMode="decimal"
-                      pattern="(0|[1-9][0-9]{0,15})([.][0-9]{1,8})?"
-                    />
-                  </Field>
-                  <Field label={tr('买入价（每克，选填）')}>
-                    <input
-                      name="metalCostPerGram"
-                      inputMode="decimal"
-                      pattern="(0|[1-9][0-9]{0,11})([.][0-9]{1,12})?"
-                    />
-                  </Field>
-                  <p className="muted">
-                    {tr('按克数添加，参考价自动估值；缺少报价时显示待估值，不计为已知零价值。')}
-                  </p>
-                </>
-              )}
-              {!modal.quick && ['account', 'asset', 'debt', 'revision', 'correction'].includes(modal.kind) && (
-                <Field label={tr('记录时间（UTC+8）')}>
-                  <input
-                    type={'datetime-local'}
-                    name="date"
-                    required
-                    min={'1900-01-01T00:00'}
-                    max={nowMinute()}
-                    defaultValue={modal.h?.time || nowMinute()}
-                  />
-                </Field>
-              )}
-              {['revision', 'correction'].includes(modal.kind) &&
-                modal.p?.kind === 'account' &&
-                modal.p.side === 'liability' && (
-                  <p className="muted">
-                    {tr('负数表示欠款，正数表示溢缴存款；溢缴部分计入总资产。')}
-                  </p>
-                )}
-              {modal.kind === 'revision' && modal.quick && modal.p?.side === 'liability' && (
-                <>
-                  <div className="actions quick-repayment-actions">
-                    {canQuickRepay(modal.p) && (
+                {modal.kind === 'revision' && modal.quick && modal.p?.side === 'liability' && (
+                  <>
+                    <div className="actions quick-repayment-actions">
+                      {canQuickRepay(modal.p) && (
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={busy}
+                          onClick={() =>
+                            setModal({ kind: 'quick-repayment', p: modal.p, quick: true })
+                          }
+                        >
+                          {tr('还款')}
+                        </button>
+                      )}
                       <button
                         type="button"
-                        className="primary"
+                        className="secondary"
                         disabled={busy}
                         onClick={() =>
-                          setModal({ kind: 'quick-repayment', p: modal.p, quick: true })
+                          void act(() => markQuickRepayment(modal.p!), tr('还款标记已保存'))
                         }
                       >
-                        {tr('还款')}
+                        {tr(
+                          isPaidForMonth(modal.p, repaymentMonth)
+                            ? '取消本月已还款'
+                            : '标记本月已还款',
+                        )}
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="secondary"
-                      disabled={busy}
-                      onClick={() =>
-                        void act(() => markQuickRepayment(modal.p!), tr('还款标记已保存'))
-                      }
-                    >
+                    </div>
+                    <p className="muted">
+                      {tr('还款会更新双方余额；月份标记只记录本月已处理，不改变金额。')}
+                    </p>
+                  </>
+                )}
+                {modal.kind === 'revision' && (
+                  <>
+                    <Field label={tr('变更原因')}>
+                      <select
+                        name="reason"
+                        defaultValue={modal.p?.kind === 'asset' ? 'valuation' : 'balance'}
+                      >
+                        <option value="balance">{tr('余额更新')}</option>
+                        <option value="valuation">{tr('估值更新')}</option>
+                        {modal.p?.side === 'liability' && (
+                          <option value="repayment">{tr('还款（填写还款后欠款）')}</option>
+                        )}
+                      </select>
+                    </Field>
+                    <p className="muted">
                       {tr(
-                        isPaidForMonth(modal.p, repaymentMonth)
-                          ? '取消本月已还款'
-                          : '标记本月已还款',
+                        '填写更新后的余额或剩余欠款，每次保存会新增历史。已有错误记录请在历史中更正。',
                       )}
-                    </button>
-                  </div>
-                  <p className="muted">
-                    {tr('还款会更新双方余额；月份标记只记录本月已处理，不改变金额。')}
+                    </p>
+                  </>
+                )}
+                {modal.kind === 'correction' && (
+                  <p className="notice warning">
+                    {tr('这将修改选中的历史金额并重算后续变化，请确认日期和余额。')}
                   </p>
-                </>
-              )}
-              {modal.kind === 'revision' && (
-                <>
-                  <Field label={tr('变更原因')}>
-                    <select
-                      name="reason"
-                      defaultValue={modal.p?.kind === 'asset' ? 'valuation' : 'balance'}
-                    >
-                      <option value="balance">{tr('余额更新')}</option>
-                      <option value="valuation">{tr('估值更新')}</option>
-                      {modal.p?.side === 'liability' && (
-                        <option value="repayment">{tr('还款（填写还款后欠款）')}</option>
+                )}
+                {['account', 'asset', 'debt', 'edit'].includes(modal.kind) && (
+                  <details className="position-options" open={modal.kind === 'edit'}>
+                    <summary>
+                      {tr(
+                        modal.kind === 'account' || modal.p?.kind === 'account'
+                          ? '分组、图标和显示设置'
+                          : '统计和显示设置',
                       )}
-                    </select>
-                  </Field>
-                  <p className="muted">
-                    {tr(
-                      '填写更新后的余额或剩余欠款，每次保存会新增历史。已有错误记录请在历史中更正。',
-                    )}
-                  </p>
-                </>
-              )}
-              {modal.kind === 'correction' && (
-                <p className="notice warning">
-                  {tr('这将修改选中的历史金额并重算后续变化，请确认日期和余额。')}
-                </p>
-              )}
-              {modal.kind === 'links' ? (
-                <div className="link-options">
-                  {linkOptions.length ? (
-                    linkOptions.map((p) => (
-                      <label key={p.id}>
-                        <input
-                          type="checkbox"
-                          name="targetIds"
-                          value={p.id}
-                          defaultChecked={modal.p!.outgoing.some((l) => l.targetId === p.id)}
+                    </summary>
+                    <label className="check-line">
+                      <input
+                        name="included"
+                        type="checkbox"
+                        defaultChecked={modal.p?.included !== false}
+                      />
+                      {tr('计入资产总览')}
+                    </label>
+                    <p className="muted">
+                      {tr('取消后不参与资产、负债及净资产轨迹，仍可管理和转账。')}
+                    </p>
+                    <label className="check-line">
+                      <input name="hidden" type="checkbox" defaultChecked={modal.p?.hidden} />
+                      {tr('隐藏此项目（密码验证后可查看和编辑）')}
+                    </label>
+                    {(modal.kind === 'account' || modal.p?.kind === 'account') && (
+                      <>
+                        <IconPicker
+                          key={modal.p?.id || 'new-account'}
+                          initialId={modal.p?.iconId}
                         />
-                        {p.name} · {tr(labels[p.kind])}
-                      </label>
-                    ))
-                  ) : (
-                    <p>{tr('请先创建账户或独立资产。')}</p>
-                  )}
-                </div>
-              ) : (
-                modal.kind !== 'reveal' && (
-                  <Field label={tr('备注')}>
-                    <textarea
-                      name="notes"
-                      maxLength={2000}
-                      rows={3}
-                      defaultValue={modal.h?.notes || modal.p?.notes || ''}
+                        <Field label={tr('账户分组')}>
+                          <input
+                            name="groupName"
+                            maxLength={60}
+                            defaultValue={modal.p?.groupName || ''}
+                            list="account-groups"
+                            placeholder={tr('例如：日常、消费、理财')}
+                          />
+                          <datalist id="account-groups">
+                            {groups.filter(Boolean).map((g) => (
+                              <option key={g} value={g} />
+                            ))}
+                          </datalist>
+                        </Field>
+                      </>
+                    )}
+                  </details>
+                )}
+                {modal.kind === 'links' ? (
+                  <div className="link-options">
+                    {linkOptions.length ? (
+                      linkOptions.map((p) => (
+                        <label key={p.id}>
+                          <input
+                            type="checkbox"
+                            name="targetIds"
+                            value={p.id}
+                            defaultChecked={modal.p!.outgoing.some((l) => l.targetId === p.id)}
+                          />
+                          {p.name} · {tr(labels[p.kind])}
+                        </label>
+                      ))
+                    ) : (
+                      <p>{tr('请先创建账户或独立资产。')}</p>
+                    )}
+                  </div>
+                ) : (
+                  modal.kind !== 'reveal' && (
+                    <OptionalNote
+                      initial={modal.h?.notes ?? (modal.kind === 'edit' ? modal.p?.notes : '')}
                     />
-                  </Field>
-                )
-              )}
-
+                  )
+                )}
+              </div>
               <div className="modal-actions">
                 <button
                   className="secondary"
                   type="button"
                   disabled={busy}
-                  onClick={() => setModal(null)}
+                  onClick={() => setModal(modal.resume ?? null)}
                 >
                   {tr('取消')}
                 </button>
@@ -3558,6 +3315,7 @@ export default function App() {
       )}
       {draftId && (
         <AgentDrafts
+          readOnly={!canWrite}
           initialId={draftId}
           close={() => {
             setDraftId(null);
@@ -3570,111 +3328,5 @@ export default function App() {
         />
       )}
     </div>,
-  );
-}
-function HistoryTable({
-  rows,
-  open,
-  correct,
-  remove,
-  busy = false,
-}: {
-  rows: History[];
-  open?: (id: string) => void;
-  correct?: (h: History) => void;
-  remove?: (h: History) => void;
-  busy?: boolean;
-}) {
-  return rows.length ? (
-    <div className="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>{tr('项目 / 日期')}</th>
-            <th>{tr('变更前')}</th>
-            <th>{tr('变更后')}</th>
-            <th>{tr('变化额')}</th>
-            <th className="notes-cell">{tr('备注')}</th>
-            {correct && <th>{tr('操作')}</th>}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((h) => (
-            <tr key={h.id}>
-              <td>
-                {open ? (
-                  <button className="text" onClick={() => open(h.positionId)}>
-                    {h.name}
-                  </button>
-                ) : (
-                  h.name
-                )}
-                <small>
-                  {displayTime(h.time)} ·{' '}
-                  {
-                    (
-                      {
-                        initial: tr('初始记录'),
-                        scheduled_expense: tr('计划支出'),
-                        balance: tr('余额更新'),
-                        valuation: tr('估值更新'),
-                        repayment: tr('还款'),
-                        correction: tr('更正'),
-                        transfer_out: tr('转账转出'),
-                        transfer_in: tr('转账到账'),
-                        loan_borrow: tr('借入到账'),
-                        loan_lend: tr('借出付款'),
-                        loan_collect: tr('收回借款'),
-                        loan_repay: tr('偿还债务'),
-                      } as Record<string, string>
-                    )[h.reason]
-                  }
-                </small>
-              </td>
-              <td
-                className={
-                  positionAmount(h, h.before).startsWith('-') ? 'danger-text' : 'income-text'
-                }
-              >
-                {money(positionAmount(h, h.before), h.currency)}
-              </td>
-              <td
-                className={
-                  positionAmount(h, h.after).startsWith('-') ? 'danger-text' : 'income-text'
-                }
-              >
-                {money(positionAmount(h, h.after), h.currency)}
-              </td>
-              <td
-                className={
-                  positionAmount(h, h.delta).startsWith('-') ? 'danger-text' : 'income-text'
-                }
-              >
-                {money(positionAmount(h, h.delta), h.currency)}
-              </td>
-              <td className="notes-cell">{h.notes || '—'}</td>
-              {correct && (
-                <td className="record-actions">
-                  <button className="text" disabled={busy} onClick={() => correct(h)}>
-                    {tr(
-                      h.reason.startsWith('transfer_') || h.reason.startsWith('loan_')
-                        ? '修改资金往来'
-                        : '更正',
-                    )}
-                  </button>
-                  {remove && (
-                    <button className="text danger-text" disabled={busy} onClick={() => remove(h)}>
-                      {tr('删除')}
-                    </button>
-                  )}
-                </td>
-              )}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  ) : (
-    <Empty title={tr('暂无变化记录')} body={tr('添加项目或更新金额后，历史会自动保存在这里。')} />
   );
 }

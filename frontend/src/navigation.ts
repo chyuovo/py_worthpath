@@ -26,3 +26,14 @@ export function navigationDestination(group: string, hidden: string[], role?: st
           : [group];
   return availablePages(pages, hidden, role)[0];
 }
+
+export function pageForUser(page: string, hidden: string[], role?: string): string {
+  if (page === 'agent-review') return page;
+  const options = availablePages(
+    [...overviewPages, ...accountPages, 'calendar', ...settingsPages, 'admin'],
+    hidden,
+    role,
+  );
+  if (options.includes(page)) return page;
+  return navigationDestination(navigationGroup(page), hidden, role) ?? options[0];
+}

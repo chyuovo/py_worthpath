@@ -1,7 +1,5 @@
 """前端托管契约：不连接 MySQL，临时资源由 pytest 管理。"""
 
-from pathlib import Path
-
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.exceptions import HTTPException

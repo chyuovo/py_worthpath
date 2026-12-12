@@ -28,9 +28,6 @@ export function PrimaryNav({
     if (el) {
       const scale = magnify && !matchMedia('(prefers-reduced-motion: reduce)').matches ? 1.14 : 1;
       el.style.transform = 'translateX(' + left + 'px) scale(' + scale + ')';
-      el.style.setProperty('--lens-x', left + 'px');
-      el.style.setProperty('--lens-center', left + width / 2 + 'px');
-      el.style.setProperty('--nav-width', (nav.current?.clientWidth || 0) + 'px');
       el.style.width = width + 'px';
       el.style.height = height + 'px';
     }
@@ -126,19 +123,7 @@ export function PrimaryNav({
         }
       }}
     >
-      <span ref={lens} className="nav-glass-lens" aria-hidden="true">
-        <span
-          className="nav-lens-content"
-          style={{ gridTemplateColumns: 'repeat(' + items.length + ', minmax(0, 1fr))' }}
-        >
-          {items.map((item) => (
-            <span key={item.key} className="nav-lens-item">
-              {item.icon}
-              <span>{item.label}</span>
-            </span>
-          ))}
-        </span>
-      </span>
+      <span ref={lens} className="nav-glass-lens" aria-hidden="true" />
       {items.map((item) => (
         <button
           key={item.key}

@@ -1,6 +1,26 @@
 # 恢复和清空：所有写入均在单个串行化事务内；只追加新项目，不覆盖旧数据。
-from .backup import *
-from . import auth
+import base64
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from sqlalchemy import delete, select, update
+
+from .backup import data, fingerprint, pack, unpack, validate
+from .backup.state import claim, stage
+from .common import business_date, dec, fail, now, one
+from .icons import persist
+from .models import (
+    ExchangeRate,
+    Icon,
+    MetalPrice,
+    Position,
+    PositionLink,
+    Revision,
+    Schedule,
+    Session,
+    Transfer,
+    User,
+)
 
 
 def conflicts(incoming, existing):
@@ -183,96 +203,62 @@ def restore(s, r, b):
     return {"ok": True, "positions": len(b["positions"])}
 
 
-def dispatch(s, r, request, response, body):
-    path = request.scope["route"].path
-    if path == "/api/backup":
-        b = data(s, r.userId)
-        session = s.get(Session, r.sessionId)
-        session.backupDigest = fingerprint(b)
-        session.backupExpiresAt = now() + timedelta(minutes=10)
-        return Response(
-            pack(b),
-            media_type="application/zip",
-            headers={
-                "Content-Disposition": 'attachment; filename="worthpath-'
-                + b["exportedAt"][:10]
-                + '.zip"'
-            },
+def download(s, r):
+    b = data(s, r.userId)
+    session = s.get(Session, r.sessionId)
+    session.backupDigest = fingerprint(b)
+    session.backupExpiresAt = now() + timedelta(minutes=10)
+    return pack(b), b["exportedAt"][:10]
+
+
+def clear_status(s, r):
+    session = s.get(Session, r.sessionId)
+    return {
+        "ready": bool(
+            session.backupDigest
+            and session.backupExpiresAt
+            and session.backupExpiresAt > now()
         )
-    if path == "/api/backup/clear-status":
-        session = s.get(Session, r.sessionId)
-        return {
-            "ready": bool(
-                session.backupDigest
-                and session.backupExpiresAt
-                and session.backupExpiresAt > now()
-            )
-        }
-    if path == "/api/backup/clear":
-        if body != {"confirmation": "确定清空"}:
-            fail("清空确认无效")
-        s.scalar(select(User).where(User.id == r.userId).with_for_update())
-        session = s.get(Session, r.sessionId)
-        if (
-            not session.backupDigest
-            or not session.backupExpiresAt
-            or session.backupExpiresAt <= now()
-        ):
-            fail("请先下载当前账号备份，再进入下一步（10 分钟内有效）")
-        if fingerprint(data(s, r.userId)) != session.backupDigest:
-            fail("数据已变化，请重新下载备份", 409)
-        for model in (Schedule, Position, MetalPrice, ExchangeRate):
-            s.execute(delete(model).where(model.userId == r.userId))
-        s.execute(delete(Icon).where(Icon.ownerId == r.userId, Icon.shared.is_(False)))
-        s.execute(
-            update(Session)
-            .where(Session.userId == r.userId)
-            .values(backupDigest=None, backupExpiresAt=None)
-        )
-        return {"ok": True}
-    if path == "/api/backup/upload":
-        payload = body.get("_filePath") or body.get("_file")
-        if not payload:
-            fail("请选择 ZIP 备份文件")
-        b = unpack(payload)
-        result = preview(s, r, b)
-        for key, entry in list(uploads.items()):
-            if entry["expires"] < now() or entry["userId"] == r.userId:
-                uploads.pop(key)
-                entry["path"].unlink(missing_ok=True)
-        token = str(uuid4())
-        folder = ROOT / "runtime/imports"
-        folder.mkdir(parents=True, exist_ok=True)
-        target = folder / (token + ".zip")
-        if isinstance(payload, bytes):
-            target.write_bytes(payload)
-        else:
-            Path(payload).replace(target)
-        uploads[token] = dict(
-            userId=r.userId,
-            sessionId=r.sessionId,
-            path=target,
-            expires=now() + timedelta(minutes=15),
-        )
-        return {**result, "token": token}
-    if path == "/api/backup/import-file":
-        if (
-            not isinstance(body, dict)
-            or set(body) != {"confirmed", "token"}
-            or body["confirmed"] is not True
-        ):
-            fail("请确认恢复操作")
-        entry = uploads.get(body["token"])
-        if (
-            not entry
-            or entry["userId"] != r.userId
-            or entry["sessionId"] != r.sessionId
-            or entry["expires"] < now()
-        ):
-            fail("导入预览已失效，请重新选择备份")
-        uploads.pop(body["token"])
-        try:
-            return restore(s, r, unpack(entry["path"]))
-        finally:
-            entry["path"].unlink(missing_ok=True)
-    return NotImplemented
+    }
+
+
+def clear(s, r, body):
+    if body != {"confirmation": "确定清空"}:
+        fail("清空确认无效")
+    s.scalar(select(User).where(User.id == r.userId).with_for_update())
+    session = s.get(Session, r.sessionId)
+    if (
+        not session.backupDigest
+        or not session.backupExpiresAt
+        or session.backupExpiresAt <= now()
+    ):
+        fail("请先下载当前账号备份，再进入下一步（10 分钟内有效）")
+    if fingerprint(data(s, r.userId)) != session.backupDigest:
+        fail("数据已变化，请重新下载备份", 409)
+    for model in (Schedule, Position, MetalPrice, ExchangeRate):
+        s.execute(delete(model).where(model.userId == r.userId))
+    s.execute(delete(Icon).where(Icon.ownerId == r.userId, Icon.shared.is_(False)))
+    s.execute(
+        update(Session)
+        .where(Session.userId == r.userId)
+        .values(backupDigest=None, backupExpiresAt=None)
+    )
+    return {"ok": True}
+
+
+def preview_file(s, r, payload):
+    if not isinstance(payload, Path):
+        fail("请选择 ZIP 备份文件")
+    result = preview(s, r, unpack(payload))
+    return {**result, "token": stage(s, r, payload)}
+
+
+def import_file(s, r, body):
+    if (
+        not isinstance(body, dict)
+        or set(body) != {"confirmed", "token"}
+        or body["confirmed"] is not True
+    ):
+        fail("请确认恢复操作")
+    path = claim(s, r, body["token"])
+    return restore(s, r, unpack(path))

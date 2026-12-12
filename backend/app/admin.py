@@ -1,8 +1,10 @@
 # 管理员业务：角色不授予其他用户的财务访问权限，权限变化撤销原有授权。
-from sqlalchemy import select, delete, update, func
-from .common import *
-from .models import *
+from sqlalchemy import delete, func, select, update
+
 from . import auth
+from .common import fail, now
+from .models import AgentAuthorization, AgentGrant, AgentOperation, Icon, Session, User
+from .pagination import offset_page
 
 
 def summary(u):
@@ -19,57 +21,52 @@ def require_admin(s, r):
     return u
 
 
-def dispatch(s, r, request, response, body):
-    path = request.scope["route"].path
-    if not path.startswith("/api/admin/users"):
-        return NotImplemented
-    actor = require_admin(s, r)
-    method = request.method
-    if method == "GET":
-        try:
-            offset = int(request.query_params.get("offset", 0))
-            limit = int(request.query_params.get("limit", 50))
-            assert offset >= 0 and 1 <= limit <= 100
-        except (ValueError, AssertionError):
-            fail("分页参数无效")
-        return dict(
-            items=[
-                summary(u)
-                for u in s.scalars(
-                    select(User)
-                    .order_by(User.createdAt, User.id)
-                    .offset(offset)
-                    .limit(limit)
-                )
-            ],
-            total=s.scalar(select(func.count()).select_from(User)),
-            offset=offset,
-            limit=limit,
-        )
-    if method == "POST":
-        if (
-            not isinstance(body, dict)
-            or set(body) - {"username", "password", "role"}
-            or not {"username", "password"}.issubset(body)
-        ):
-            fail("账号参数无效")
-        role = body.get("role", "user")
-        if role not in ("admin", "user", "readonly"):
-            fail("角色无效")
-        u = User(
-            username=auth.username(body["username"]),
-            passwordHash=auth.hash_password(auth.password(body["password"], True)),
-            role=role,
-            mustChangePassword=True,
-        )
-        s.add(u)
-        s.flush()
-        return summary(u)
-    id = request.path_params["id"]
+def list_users(s, r, query):
+    require_admin(s, r)
+    offset, limit = offset_page(query)
+    return dict(
+        items=[
+            summary(u)
+            for u in s.scalars(
+                select(User)
+                .order_by(User.createdAt, User.id)
+                .offset(offset)
+                .limit(limit)
+            )
+        ],
+        total=s.scalar(select(func.count()).select_from(User)),
+        offset=offset,
+        limit=limit,
+    )
+
+
+def create(s, r, body):
+    require_admin(s, r)
+    if (
+        not isinstance(body, dict)
+        or set(body) - {"username", "password", "role"}
+        or not {"username", "password"}.issubset(body)
+    ):
+        fail("账号参数无效")
+    role = body.get("role", "user")
+    if role not in ("admin", "user", "readonly"):
+        fail("角色无效")
+    u = User(
+        username=auth.username(body["username"]),
+        passwordHash=auth.hash_password(auth.password(body["password"], True)),
+        role=role,
+        mustChangePassword=True,
+    )
+    s.add(u)
+    s.flush()
+    return summary(u)
+
+
+def _target(s, r, id, *, deleting):
     if id == r.userId:
         fail(
             "不能修改自己的系统权限或封禁自己"
-            if method == "PATCH"
+            if not deleting
             else "不能删除当前登录的管理员账号",
             403,
         )
@@ -79,33 +76,43 @@ def dispatch(s, r, request, response, body):
     target = s.get(User, id)
     if not target:
         fail("账号不存在", 404)
-    if method == "DELETE":
-        auth.limit(request)
-        if not isinstance(body, dict) or set(body) != {
-            "currentPassword",
-            "confirmationUsername",
-        }:
-            fail("删除确认参数无效")
-        if not auth.compare(auth.password(body["currentPassword"]), actor.passwordHash):
-            fail("当前密码错误", 403)
-        if target.username != "admin" or target.role != "admin":
-            fail("仅允许删除默认 admin 账号，其他账号不可删除", 403)
-        if body["confirmationUsername"] != target.username:
-            fail("确认账号名称不一致，请重新核对")
-        if not s.scalar(
-            select(func.count())
-            .select_from(User)
-            .where(
-                User.id != id,
-                User.role == "admin",
-                User.banned.is_(False),
-                User.mustChangePassword.is_(False),
-            )
-        ):
-            fail("请先设置另一位已完成改密且未封禁的管理员", 403)
-        s.execute(delete(Icon).where(Icon.ownerId == id, Icon.shared.is_(False)))
-        s.delete(target)
-        return {"ok": True}
+    return target
+
+
+def remove(s, r, id, body, request):
+    actor = require_admin(s, r)
+    target = _target(s, r, id, deleting=True)
+    auth.limit(request)
+    if not isinstance(body, dict) or set(body) != {
+        "currentPassword",
+        "confirmationUsername",
+    }:
+        fail("删除确认参数无效")
+    if not auth.compare(auth.password(body["currentPassword"]), actor.passwordHash):
+        fail("当前密码错误", 403)
+    if target.username != "admin" or target.role != "admin":
+        fail("仅允许删除默认 admin 账号，其他账号不可删除", 403)
+    if body["confirmationUsername"] != target.username:
+        fail("确认账号名称不一致，请重新核对")
+    if not s.scalar(
+        select(func.count())
+        .select_from(User)
+        .where(
+            User.id != id,
+            User.role == "admin",
+            User.banned.is_(False),
+            User.mustChangePassword.is_(False),
+        )
+    ):
+        fail("请先设置另一位已完成改密且未封禁的管理员", 403)
+    s.execute(delete(Icon).where(Icon.ownerId == id, Icon.shared.is_(False)))
+    s.delete(target)
+    return {"ok": True}
+
+
+def edit(s, r, id, body):
+    require_admin(s, r)
+    target = _target(s, r, id, deleting=False)
     if not isinstance(body, dict) or not body or set(body) - {"role", "banned"}:
         fail("账号参数无效")
     if "role" in body and body["role"] not in ("admin", "user", "readonly"):

@@ -1,3 +1,4 @@
+import type { MovementInput } from './movement';
 import React, { useState } from 'react';
 import { repaymentFee } from './repayment';
 import { AccountPicker } from './AccountPicker';
@@ -118,11 +119,13 @@ export function QuickRepayment({
   accounts,
   busy,
   submit,
+  create,
 }: {
+  create: () => void;
   target: Position;
   accounts: Position[];
   busy: boolean;
-  submit: (data: unknown) => void;
+  submit: (data: MovementInput) => void;
 }) {
   const choices = accounts.filter(
     (p) => p.kind === 'account' && p.side === 'asset' && !p.archived && p.id !== target.id,
@@ -138,7 +141,12 @@ export function QuickRepayment({
         {tr('从付款账户转入欠款账户，双方余额同步更新；这里填写本次还款金额。')}
       </p>
       {!choices.length ? (
-        <p>{tr('请先添加启用的资产账户作为付款账户。')}</p>
+        <>
+          <p>{tr('请先添加启用的资产账户作为付款账户。')}</p>
+          <button className="secondary" disabled={busy} onClick={create}>
+            {tr('新增账户')}
+          </button>
+        </>
       ) : (
         <>
           <label>
@@ -156,9 +164,6 @@ export function QuickRepayment({
               source={source}
               target={target}
               busy={busy}
-              changeSource={() => setSourceId('')}
-              changeTarget={() => {}}
-              fixedTarget
               repayment
               actionLabel={tr('确认还款')}
               submit={submit}

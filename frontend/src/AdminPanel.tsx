@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { api, type User } from './api';
+import { api, readView, type User } from './api';
 import { t as tr } from './i18n';
 import { SharedIconAdmin } from './SharedIconAdmin';
 type Account = {
@@ -23,24 +23,16 @@ export function AdminPanel({ user, report }: { user: User; report: (e: unknown) 
   const [deleting, setDeleting] = useState<Account | null>(null);
   const [confirmation, setConfirmation] = useState('');
   useEffect(() => {
-    let cancelled = false;
     setBusy(true);
-    void api<{ items: Account[]; total: number }>('/admin/users?limit=50&offset=' + offset)
-      .then((data) => {
-        if (!cancelled) {
-          setItems(data.items);
-          setTotal(data.total);
-        }
-      })
-      .catch((e) => {
-        if (!cancelled) report(e);
-      })
-      .finally(() => {
-        if (!cancelled) setBusy(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+    return readView<{ items: Account[]; total: number }>(
+      '/admin/users?limit=50&offset=' + offset,
+      (data) => {
+        setItems(data.items);
+        setTotal(data.total);
+      },
+      report,
+      () => setBusy(false),
+    );
   }, [offset, version]);
   async function create(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();

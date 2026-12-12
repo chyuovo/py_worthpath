@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { api } from './api';
+import { RefreshCw } from 'lucide-react';
+import { api, readView } from './api';
 import { AgentDrafts, ReviewDialog } from './AgentDrafts';
 import { toolLabel, statusLabel, permissionLabel } from './agent-display';
 import { showToast, useToast } from './Toast';
@@ -117,7 +118,13 @@ function codexSetupPrompt(url: string, level: string, hiddenRead = false, hidden
 }
 
 const connectionExpiry = (g: Connection) => (g.clientId ? g.refreshExpiresAt : g.expiresAt);
-export function AgentConnections({ changed }: { changed?: () => void }) {
+export function AgentConnections({
+  changed,
+  readOnly,
+}: {
+  changed?: () => void;
+  readOnly: boolean;
+}) {
   const [editing, setEditing] = useState<Connection | null>(null);
   const [editPermission, setEditPermission] = useState('read');
   const [editHiddenRead, setEditHiddenRead] = useState(false);
@@ -127,7 +134,7 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
     [view, setView] = useState('connect'),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
-    [permission, setPermission] = useState('draft'),
+    [permission, setPermission] = useState(readOnly ? 'read' : 'draft'),
     [codexHiddenRead, setCodexHiddenRead] = useState(false),
     [codexHiddenWrite, setCodexHiddenWrite] = useState(false),
     [token, setToken] = useState(''),
@@ -136,14 +143,17 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
     [hiddenWrite, setHiddenWrite] = useState(false),
     [search, setSearch] = useState('');
   useToast(error, 'error');
-  const load = async () => setData(await api<Management>('/agent'));
+  const [revision, setRevision] = useState(0);
+  function reload() {
+    setRevision((value) => value + 1);
+  }
   async function act(work: () => Promise<unknown>) {
     if (busy) return;
     setBusy(true);
     setError('');
     try {
       await work();
-      await load();
+      reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : '操作失败');
     } finally {
@@ -151,8 +161,15 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
     }
   }
   useEffect(() => {
-    void act(load);
-  }, []);
+    setBusy(true);
+    setError('');
+    return readView<Management>(
+      '/agent',
+      setData,
+      (error) => setError(error.message),
+      () => setBusy(false),
+    );
+  }, [revision]);
   async function copy(text: string, label: string) {
     try {
       await navigator.clipboard.writeText(text);
@@ -171,13 +188,15 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
   return (
     <section className="panel agent-panel">
       <div className="agent-heading">
-        <div>
-          <p className="eyebrow">AGENT CONNECTIONS</p>
-          <h2>让助手连接你的资产空间</h2>
-          <p className="muted">选择权限、连接助手，随时查看和管理它提出的修改。</p>
-        </div>
-        <button className="secondary" disabled={busy} onClick={() => void act(load)}>
-          刷新
+        <h2>助手连接</h2>
+        <button
+          className="icon"
+          aria-label="刷新连接"
+          title="刷新连接"
+          disabled={busy}
+          onClick={reload}
+        >
+          <RefreshCw size={17} className={busy ? 'refresh-spinning' : undefined} />
         </button>
       </div>
       <nav className="agent-tabs" aria-label="Agent 功能分区">
@@ -189,7 +208,7 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
         ].map(([key, label]) => (
           <button
             key={key}
-            className={view === key ? 'primary' : 'secondary'}
+            className="agent-tab"
             aria-pressed={view === key}
             onClick={() => setView(key)}
           >
@@ -213,22 +232,24 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
                 ['read', '只读查询', '只查看账户、余额和统计。'],
                 ['draft', '草稿修改', '每次修改先由你确认，建议从这里开始。'],
                 ['write', '直接写入', '普通修改立即执行，适合你信任的助手。'],
-              ].map(([key, title, detail]) => (
-                <button
-                  key={key}
-                  className={
-                    permission === key ? 'permission-choice selected' : 'permission-choice'
-                  }
-                  aria-pressed={permission === key}
-                  onClick={() => {
-                    setPermission(key);
-                    if (key === 'read') setCodexHiddenWrite(false);
-                  }}
-                >
-                  <strong>{title}</strong>
-                  <span>{detail}</span>
-                </button>
-              ))}
+              ]
+                .filter(([key]) => !readOnly || key === 'read')
+                .map(([key, title, detail]) => (
+                  <button
+                    key={key}
+                    className={
+                      permission === key ? 'permission-choice selected' : 'permission-choice'
+                    }
+                    aria-pressed={permission === key}
+                    onClick={() => {
+                      setPermission(key);
+                      if (key === 'read') setCodexHiddenWrite(false);
+                    }}
+                  >
+                    <strong>{title}</strong>
+                    <span>{detail}</span>
+                  </button>
+                ))}
             </div>
             <fieldset className="agent-scope-options">
               <legend>申请隐藏账户权限（默认关闭）</legend>
@@ -243,7 +264,7 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
                 />
                 允许读取隐藏账户
               </label>
-              <label className="check-line">
+              <label className="check-line" hidden={readOnly}>
                 <input
                   type="checkbox"
                   checked={codexHiddenWrite}
@@ -371,14 +392,16 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
                         onClick={() => {
                           setEditing(g);
                           setEditPermission(
-                            g.scopes.includes('write')
-                              ? 'write'
-                              : g.scopes.includes('draft')
-                                ? 'draft'
-                                : 'read',
+                            readOnly
+                              ? 'read'
+                              : g.scopes.includes('write')
+                                ? 'write'
+                                : g.scopes.includes('draft')
+                                  ? 'draft'
+                                  : 'read',
                           );
                           setEditHiddenRead(g.scopes.includes('hidden_read'));
-                          setEditHiddenWrite(g.scopes.includes('hidden_write'));
+                          setEditHiddenWrite(!readOnly && g.scopes.includes('hidden_write'));
                         }}
                       >
                         修改权限
@@ -454,8 +477,8 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
                   }}
                 >
                   <option value="read">只读查询</option>
-                  <option value="draft">草稿修改</option>
-                  <option value="write">直接写入</option>
+                  {!readOnly && <option value="draft">草稿修改</option>}
+                  {!readOnly && <option value="write">直接写入</option>}
                 </select>
               </label>
               <fieldset className="agent-scope-options">
@@ -471,7 +494,7 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
                   />
                   允许读取隐藏账户
                 </label>
-                <label className="check-line">
+                <label className="check-line" hidden={readOnly}>
                   <input
                     type="checkbox"
                     checked={hiddenWrite}
@@ -509,9 +532,11 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
       {data && view === 'operations' && (
         <section className="agent-card">
           <h3>待确认草稿</h3>
-          <button className="primary" disabled={busy} onClick={() => setReview('all')}>
-            审阅全部草稿
-          </button>
+          {!readOnly && pending.length > 0 && (
+            <button className="primary" disabled={busy} onClick={() => setReview('all')}>
+              审阅全部草稿
+            </button>
+          )}
           {!pending.length && <p className="agent-empty">没有等待确认的修改。</p>}
           {pending.map((o) => (
             <div className="agent-row" key={o.id}>
@@ -659,8 +684,8 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
                 }}
               >
                 <option value="read">只读查询</option>
-                <option value="draft">草稿修改</option>
-                <option value="write">直接写入</option>
+                {!readOnly && <option value="draft">草稿修改</option>}
+                {!readOnly && <option value="write">直接写入</option>}
               </select>
             </label>
             {editPermission === 'write' && (
@@ -681,7 +706,7 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
                 />
                 允许读取隐藏账户
               </label>
-              <label className="check-line">
+              <label className="check-line" hidden={readOnly}>
                 <input
                   type="checkbox"
                   checked={editHiddenWrite}
@@ -719,10 +744,11 @@ export function AgentConnections({ changed }: { changed?: () => void }) {
       )}
       {review !== null && (
         <AgentDrafts
+          readOnly={readOnly}
           initialId={review === 'all' ? undefined : review}
           close={() => setReview(null)}
           changed={() => {
-            void load();
+            reload();
             changed?.();
           }}
         />

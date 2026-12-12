@@ -1,11 +1,13 @@
 # 请求校验：禁止未知字段，金额必须为十进制字符串，避免浮点误差。
 """Strict decimal-string and business-time input contracts."""
 
-from typing import Literal
 import re
+from typing import Literal
 from uuid import UUID
+
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
-from .common import *
+
+from .common import business_date, dec, now
 
 
 class Input(BaseModel):
@@ -37,10 +39,19 @@ def check_date(v, future=False):
         r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?", v
     ):
         raise ValueError("业务时间无效或在未来（北京时间）")
+    if v < "1900-01-01":
+        raise ValueError("业务时间无效或在未来（北京时间）")
     d = business_date(v)
-    if v < "1900-01-01" or (not future and d > now()):
+    if not future and d > now():
         raise ValueError("业务时间无效或在未来（北京时间）")
     return v
+
+
+def check_day(value: str) -> str:
+    """Date-range endpoints accept whole business days, never a time of day."""
+    if not isinstance(value, str) or len(value) != 10:
+        raise ValueError("请使用年-月-日格式")
+    return check_date(value)
 
 
 class Meta(Input):
@@ -198,4 +209,68 @@ class TransferInput(Input):
             raise ValueError("不能向同一账户转账")
         if -dec(self.fee) > dec(self.amount):
             raise ValueError("手续费优惠不能超过转出金额")
+        return self
+
+
+class ScheduleInput(Input):
+    name: str
+    operation: Literal["expense", "transfer"]
+    sourceId: str
+    targetId: str | None = None
+    amount: str
+    received: str = "0"
+    nextAt: str
+    intervalDays: int
+    notes: str = ""
+
+    @field_validator("name")
+    @classmethod
+    def title(cls, value):
+        value = value.strip()
+        if not 1 <= len(value) <= 100:
+            raise ValueError("计划名称无效")
+        return value
+
+    @field_validator("sourceId", "targetId")
+    @classmethod
+    def account(cls, value):
+        if value is not None:
+            UUID(value)
+        return value
+
+    @field_validator("nextAt")
+    @classmethod
+    def first_run(cls, value):
+        if len(value) != 16:
+            raise ValueError("计划时间无效")
+        return check_date(value, future=True)
+
+    @field_validator("intervalDays", mode="before")
+    @classmethod
+    def interval(cls, value):
+        # Keep the original form-string contract but never truncate a fractional day.
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+            value = int(value)
+        if type(value) is not int or not 0 <= value <= 3650:
+            raise ValueError("计划间隔无效")
+        return value
+
+    @field_validator("notes")
+    @classmethod
+    def memo(cls, value):
+        return Meta.memo(value)
+
+    @model_validator(mode="after")
+    def validate_pair(self):
+        money(self.amount, signed=False, positive=True)
+        money(self.received, signed=False)
+        if self.operation == "expense":
+            if self.targetId is not None:
+                raise ValueError("支出计划无需转入账户")
+        elif (
+            not self.targetId
+            or self.sourceId == self.targetId
+            or dec(self.received) <= 0
+        ):
+            raise ValueError("转账计划须选择不同账户并填写到账金额")
         return self

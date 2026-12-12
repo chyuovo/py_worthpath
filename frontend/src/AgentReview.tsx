@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, money } from './api';
+import { api, readView, money } from './api';
 import { showToast } from './Toast';
 import {
   displayValue,
@@ -55,7 +55,6 @@ export function AgentAuthorization({ id }: { id: string | null }) {
     [error, setError] = useState(''),
     [reload, setReload] = useState(0);
   useEffect(() => {
-    let active = true;
     setConsent(null);
     setError('');
     setLevel('read');
@@ -66,16 +65,11 @@ export function AgentAuthorization({ id }: { id: string | null }) {
       setError('授权链接缺少请求编号，请从客户端重新发起连接。');
       return;
     }
-    void api<Consent>('/agent/authorizations/' + id)
-      .then((v) => {
-        if (active) setConsent(v);
-      })
-      .catch((e) => {
-        if (active) setError(e.message);
-      });
-    return () => {
-      active = false;
-    };
+    return readView<Consent>(
+      '/agent/authorizations/' + encodeURIComponent(id),
+      setConsent,
+      (error) => setError(error.message),
+    );
   }, [id, reload]);
   const selected = consent
     ? [
@@ -124,7 +118,10 @@ export function AgentAuthorization({ id }: { id: string | null }) {
           ['draft', '草稿修改', '提出修改，由你逐项确认后执行。'],
           ['write', '直接写入', '普通账目修改立即执行，无需逐次确认。'],
         ]
-          .filter(([key]) => consent.availableScopes.includes(key))
+          .filter(
+            ([key]) =>
+              consent.availableScopes.includes(key) && (key === 'read' || consent.canWrite),
+          )
           .map(([key, title, detail]) => (
             <button
               key={key}
@@ -180,7 +177,7 @@ export function AgentAuthorization({ id }: { id: string | null }) {
             />
             允许读取隐藏账户
           </label>
-          {consent.scopes.includes('hidden_write') && (
+          {consent.canWrite && consent.scopes.includes('hidden_write') && (
             <label className="check-line">
               <input
                 type="checkbox"
@@ -299,37 +296,37 @@ export function Fields({
     </dl>
   );
 }
-export function AgentOperation({ id, changed }: { id: string | null; changed?: () => void }) {
+export function AgentOperation({
+  id,
+  changed,
+  readOnly,
+}: {
+  id: string | null;
+  changed?: () => void;
+  readOnly?: boolean;
+}) {
   const [preview, setPreview] = useState<Preview | null>(null),
     [error, setError] = useState(''),
     [busy, setBusy] = useState(false),
     [reload, setReload] = useState(0),
     [now, setNow] = useState(Date.now());
   useEffect(() => {
-    let active = true;
     setPreview(null);
     setError('');
     if (!id) {
       setError('草稿链接缺少操作编号，请从操作记录重新打开。');
       return;
     }
-    void api<Preview>('/agent/operations/' + id)
-      .then((v) => {
-        if (active) setPreview(v);
-      })
-      .catch((e) => {
-        if (active) setError(e.message);
-      });
-    return () => {
-      active = false;
-    };
+    return readView<Preview>('/agent/operations/' + encodeURIComponent(id), setPreview, (error) =>
+      setError(error.message),
+    );
   }, [id, reload]);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
   async function decide(approve: boolean) {
-    if (!preview || busy) return;
+    if (readOnly || !preview || busy) return;
     setBusy(true);
     try {
       await api('/agent/operations/' + preview.operationId, 'POST', { approve });
@@ -366,7 +363,7 @@ export function AgentOperation({ id, changed }: { id: string | null; changed?: (
       <span className="badge">{statusLabel(expired ? 'expired' : preview.status)}</span>
       <h1>{toolLabel(preview.tool)}</h1>
       <p className="muted">来自连接：{preview.connectionName}</p>
-      {pending && <p>请核对下方内容。确认后修改才会写入账目。</p>}
+      {!readOnly && pending && <p>请核对下方内容。确认后修改才会写入账目。</p>}
       {absolute && (
         <p className="agent-final-permission">金额为变更后的余额或估值；负债按欠款显示为负数。</p>
       )}
@@ -417,7 +414,7 @@ export function AgentOperation({ id, changed }: { id: string | null; changed?: (
       </details>
       <div className="modal-actions">
         <a href="/">返回资产空间</a>
-        {pending && (
+        {!readOnly && pending && (
           <>
             <button className="secondary" disabled={busy} onClick={() => void decide(false)}>
               取消草稿

@@ -1,10 +1,26 @@
 # Agent 写入：原子校验状态、幂等键及授权；网页草稿须由本人明确确认。
-import json, re
+import json
+import re
+from datetime import timedelta
+
 from sqlalchemy import select, update
-from .common import *
-from .models import *
-from . import oauth, agent_tools
-from .queries import positions_query, latest
+from sqlalchemy.orm import load_only
+
+from . import agent_tools, oauth
+from .common import business_time, digest, fail, fixed, now, one, row, serializable
+from .models import (
+    AgentOperation,
+    ExchangeRate,
+    Icon,
+    MetalPrice,
+    Position,
+    PositionLink,
+    Revision,
+    Schedule,
+    Transfer,
+    User,
+)
+from .queries import positions_query
 
 
 def stable(value):
@@ -28,29 +44,28 @@ def state(s, user_id):
         "includeIndependentAssets",
     ]
     profile = {k: getattr(u, k) for k in keys}
-    ps = []
-    for p in s.scalars(
-        select(Position).where(Position.userId == user_id).order_by(Position.id)
-    ):
-        v = row(p)
-        v["revisions"] = [
-            row(x)
-            for x in s.scalars(
-                select(Revision)
-                .where(Revision.positionId == p.id)
-                .order_by(Revision.id)
+    # Preserve the original ID ordering and serialized shape used by pending
+    # confirmations. Fetch each collection once, including hidden positions.
+    positions = {
+        p.id: {**row(p), "revisions": [], "outgoing": []}
+        for p in s.scalars(
+            select(Position).where(Position.userId == user_id).order_by(Position.id)
+        )
+    }
+    if positions:
+        for model, parent, collection in (
+            (Revision, Revision.positionId, "revisions"),
+            (PositionLink, PositionLink.sourceId, "outgoing"),
+        ):
+            children = (
+                select(model)
+                .join(Position, parent == Position.id)
+                .where(Position.userId == user_id)
+                .order_by(model.id)
             )
-        ]
-        v["outgoing"] = [
-            row(x)
-            for x in s.scalars(
-                select(PositionLink)
-                .where(PositionLink.sourceId == p.id)
-                .order_by(PositionLink.id)
-            )
-        ]
-        ps.append(v)
-    data = [profile, ps]
+            for child in s.scalars(children):
+                positions[getattr(child, parent.key)][collection].append(row(child))
+    data = [profile, list(positions.values())]
     for model in (Transfer, Schedule, ExchangeRate, MetalPrice):
         data.append(
             [
@@ -64,7 +79,10 @@ def state(s, user_id):
         [
             {k: getattr(x, k) for k in ("id", "name", "hash", "shared")}
             for x in s.scalars(
-                select(Icon).where(Icon.ownerId == user_id).order_by(Icon.id)
+                select(Icon)
+                .options(load_only(Icon.id, Icon.name, Icon.hash, Icon.shared))
+                .where(Icon.ownerId == user_id)
+                .order_by(Icon.id)
             )
         ]
     )
@@ -193,13 +211,14 @@ def preview(s, user_id, id):
             references[plan.id] = {"name": plan.name, "kind": "schedule"}
     current = None
     if op.tool in ("movement_update", "movement_delete"):
-        from .transfers import visible_transfer, describe
+        from .transfers import describe, visible_transfer
 
-        t = s.scalar(visible_transfer(s, r, id=p["id"]))
-        if t:
+        movement = s.execute(visible_transfer(r, id=p["id"])).one_or_none()
+        if movement:
+            _, source, target = movement
             current = {
                 k: v
-                for k, v in describe(s, t).items()
+                for k, v in describe(*movement).items()
                 if k
                 in (
                     "operation",
@@ -212,9 +231,8 @@ def preview(s, user_id, id):
                     "notes",
                 )
             }
-            for pid in (t.sourceId, t.targetId):
-                pos = s.get(Position, pid)
-                references[pid] = {"name": pos.name, "currency": pos.currency}
+            for pos in (source, target):
+                references[pos.id] = {"name": pos.name, "currency": pos.currency}
     elif op.tool in ("history_update", "history_delete", "balance_record"):
         q = select(Revision).where(
             Revision.positionId == p["id"],

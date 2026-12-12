@@ -1,30 +1,36 @@
-from fastapi import Request
-
 # MCP 文件票据：短期入口还必须匹配 Bearer 连接，不能通过网页 Cookie 越权。
+from datetime import timedelta
+from threading import RLock
 from uuid import uuid4
-from sqlalchemy import select
-from fastapi.responses import JSONResponse, Response
-from .common import *
-from . import oauth, icons
-from .database import transaction
+
+from . import icons, oauth
+from .common import fail, iso, now
 
 TICKETS = {}
+_lock = RLock()
+
+
+def prune_tickets(all_active=False):
+    with _lock:
+        current = now()
+        for key, entry in list(TICKETS.items()):
+            if all_active or entry["expiresAt"] <= current:
+                del TICKETS[key]
 
 
 def issue(s, g, kind, icon_id=None):
-    for key, t in list(TICKETS.items()):
-        if t["expiresAt"] < now():
-            TICKETS.pop(key)
-    if (
-        len(TICKETS) >= 1000
-        or sum(t["userId"] == g.userId for t in TICKETS.values()) >= 20
-    ):
-        fail("文件请求过多，请等待过期")
-    id = str(uuid4())
-    expires = now() + timedelta(minutes=10)
-    TICKETS[id] = dict(
-        userId=g.userId, grantId=g.id, kind=kind, iconId=icon_id, expiresAt=expires
-    )
+    with _lock:
+        prune_tickets()
+        if (
+            len(TICKETS) >= 1000
+            or sum(t["userId"] == g.userId for t in TICKETS.values()) >= 20
+        ):
+            fail("文件请求过多，请等待过期")
+        id = str(uuid4())
+        expires = now() + timedelta(minutes=10)
+        TICKETS[id] = dict(
+            userId=g.userId, grantId=g.id, kind=kind, iconId=icon_id, expiresAt=expires
+        )
     return dict(
         fileId=id,
         url=oauth.urls()[1] + "/api/agent/files/" + id,
@@ -39,12 +45,14 @@ def issue(s, g, kind, icon_id=None):
 
 
 def ticket(g, id):
-    t = TICKETS.get(id)
+    with _lock:
+        entry = TICKETS.get(id)
+        t = entry.copy() if entry else None
     if (
         not t
         or t["userId"] != g.userId
         or t["grantId"] != g.id
-        or t["expiresAt"] < now()
+        or t["expiresAt"] <= now()
     ):
         fail("文件入口已失效或不属于此连接", 403)
     return t
@@ -68,30 +76,9 @@ def publish(s, g, p):
     )
 
 
-async def handle(request: Request):
-    try:
-        with transaction() as s:
-            g = oauth.bearer(s, request)
-            id = request.path_params["id"]
-            t = ticket(g, id)
-            if (request.method == "POST") != (
-                t["kind"] == "icon"
-            ) or request.method not in ("GET", "POST"):
-                return Response(status_code=405)
-            if request.method == "GET":
-                icon = icons.visible(s, oauth.context(s, g), t["iconId"])
-                return Response(bytes(icon.data), media_type="image/png")
-            if not {"draft", "write"}.intersection(g.scopes):
-                fail("上传需要 draft 或 write 权限", 403)
-            form = await request.form(max_files=1, max_fields=0)
-            file = form.get("file")
-            if not file:
-                fail("请选择文件")
-            raw = await file.read(2 * 1024 * 1024 + 1)
-            await file.close()
-            if len(raw) > 2 * 1024 * 1024:
-                fail("图标不能超过 2 MB")
-            t["buffer"] = raw
-            return JSONResponse(serializable(status(g, id)))
-    except HTTPException as e:
-        return JSONResponse({"message": e.detail}, e.status_code)
+def store_upload(g, id, data):
+    with _lock:
+        if ticket(g, id)["kind"] != "icon":
+            fail("文件入口不支持上传", 405)
+        TICKETS[id]["buffer"] = data
+        return status(g, id)
